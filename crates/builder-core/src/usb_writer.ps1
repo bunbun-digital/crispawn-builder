@@ -9,7 +9,7 @@ $request = Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
 $expectedKeys = @('iso','efi_dir','iso_sha256','efi_sha256','disk_number','disk_unique_id','disk_bytes','report_dir')
 $actualKeys = @($request.PSObject.Properties.Name | Sort-Object) -join ','
 $baseKeys = @($expectedKeys | Sort-Object) -join ','
-$selectedKeys = @('disk_path','serial_number','layout_stamp','initialize')
+$selectedKeys = @('disk_path','serial_number','layout_stamp','initialize','erase_crispawn_data')
 $selectedBaseKeys = @($expectedKeys + $selectedKeys | Sort-Object) -join ','
 if ($actualKeys -cnotin @($baseKeys,$selectedBaseKeys)) {
     throw 'Invalid Builder USB request.'
@@ -18,6 +18,8 @@ $hasSelection = $actualKeys -ceq $selectedBaseKeys
 # LiveOS reads settings from the boot volume before the ISO's own; the Builder embeds them in the ISO.
 $EspSettingsNames = @('crispawn-config.json','perfect-backup.json')
 $initialize = $hasSelection -and [bool]$request.initialize
+# Erasing a disk that already holds CRISPAWN data needs its own explicit flag.
+$eraseCrispawnData = $hasSelection -and [bool]$request.erase_crispawn_data
 if ($request.iso_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
     $request.disk_number -lt 0 -or $request.disk_bytes -lt 536870912) {
     throw 'Invalid Builder USB identity or digest.'
@@ -68,8 +70,9 @@ function Assert-Target {
     }
     $script:targetEsp = $parts[0]
     $script:targetData = $parts[1]
-    $dataVolume = Get-Volume -Partition $parts[1]
-    if ($dataVolume.FileSystem -ne 'NTFS' -or $dataVolume.FileSystemLabel -notin @('PERFECTBACKUP','CRISPAWN')) {
+    $dataVolume = Get-VolumeWithRetry $parts[1]
+    # A renamed label is accepted when the volume still holds a CRISPAWN data directory.
+    if (!$dataVolume -or !(Test-CrispawnVolume $dataVolume)) {
         throw 'USB filesystem or label changed.'
     }
     return $disk
@@ -97,10 +100,56 @@ function Wait-DataVolumeClean {
     }
     return $false
 }
+$CrispawnLabels = @('CRISPAWN','PERFECTBACKUP')
+$CrispawnDirectories = @('crispawn','perfect-backup')
+# Root entry names of a volume, read through its volume GUID path without mounting it.
+# Throws when the volume cannot be read, so an unreadable volume is never taken as empty.
+function Get-VolumeRootNames($volume) {
+    if (!$volume.Path) { throw 'USB_NTFS_STATE_UNKNOWN: The volume has no path.' }
+    return @([IO.Directory]::GetFileSystemEntries([string]$volume.Path) | ForEach-Object { [IO.Path]::GetFileName($_) })
+}
+function Test-CrispawnVolume($volume) {
+    if ([string]$volume.FileSystem -ne 'NTFS') { return $false }
+    if ([string]$volume.FileSystemLabel -in $CrispawnLabels) { return $true }
+    $names = Get-VolumeRootNames $volume
+    return @($names | Where-Object { $_ -in $CrispawnDirectories }).Count -gt 0
+}
+function Get-VolumeWithRetry($partition) {
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $volume = Get-Volume -Partition $partition -ErrorAction SilentlyContinue
+        if ($volume) { return $volume }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+# True when any NTFS partition carries a CRISPAWN label or data directory.
+# A data partition whose volume or contents cannot be read counts as CRISPAWN data.
+function Test-CrispawnData($parts) {
+    foreach ($part in @($parts)) {
+        $volume = Get-VolumeWithRetry $part
+        if (!$volume) {
+            if ([string]$part.GptType -ieq $DataType -or [string]$part.MbrType -eq '7') { return $true }
+            continue
+        }
+        try {
+            if (Test-CrispawnVolume $volume) { return $true }
+        } catch {
+            if ([string]$volume.FileSystem -eq 'NTFS') { return $true }
+        }
+    }
+    return $false
+}
+function Assert-EraseAllowed($disk) {
+    $parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
+    if (!$eraseCrispawnData -and (Test-CrispawnData $parts)) {
+        throw 'USB_CRISPAWN_DATA_PRESENT: This disk holds CRISPAWN data. It is erased only when reinitialization is explicitly requested.'
+    }
+    return $parts
+}
 function Initialize-SelectedUsb {
     $disk = Assert-Identity $true
+    $parts = @(Assert-EraseAllowed $disk)
     Report-Progress 'initializing' 21
-    $parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
     if ($parts.Count -gt 0) {
         Clear-Disk -Number $disk.Number -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
     }
@@ -226,93 +275,146 @@ function Read-Sector([UInt64]$offset) {
         return ,$bytes
     } finally { $stream.Dispose() }
 }
-Assert-Inputs
-$disk = if ($initialize) { Assert-Identity $true } else { Assert-Target }
-$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-if ($Preflight) { Write-Output 'USB_PREFLIGHT_OK'; return }
-if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    if ($Elevated) { throw 'USB writer did not receive administrator privileges.' }
-    Report-Progress 'awaitingApproval' 18
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -RequestPath "' + $RequestPath + '" -Elevated'
-    $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
-    exit $child.ExitCode
-}
-$reportDir = [IO.Path]::GetFullPath([string]$request.report_dir)
-if (!(Test-Path -LiteralPath $reportDir -PathType Container)) { throw 'Report directory changed.' }
-if (!$initialize -and (Get-DataVolumeDirty)) {
-    throw 'USB_NTFS_DIRTY: The existing backup volume needs repair or explicit reinitialization before writing.'
-}
-Report-Progress 'preparing' 20
-$resultPath = Join-Path $reportDir 'result.json'
-if (Test-Path -LiteralPath $resultPath) { throw 'USB result already exists.' }
-$mount = Join-Path $reportDir 'esp'
-if (Test-Path -LiteralPath $mount) { throw 'ESP mount directory already exists.' }
-$null = New-Item -ItemType Directory -Path $mount -ErrorAction Stop
-$mounted = $false
-$dataMount = Join-Path $reportDir 'data'
-if (Test-Path -LiteralPath $dataMount) { throw 'Data mount directory already exists.' }
-$null = New-Item -ItemType Directory -Path $dataMount -ErrorAction Stop
-$dataMounted = $false
-try {
-    Assert-Inputs
-    if ($initialize) {
-        Initialize-SelectedUsb
+# Every entry below crispawn\backups (or the legacy perfect-backup\backups), read only.
+function Get-BackupListing([string]$dataMount) {
+    $backups = $null
+    foreach ($name in $CrispawnDirectories) {
+        $candidate = Join-Path (Join-Path $dataMount $name) 'backups'
+        if (Test-Path -LiteralPath $candidate -PathType Container) { $backups = $candidate; break }
     }
-    $disk = Assert-Target
-    $esp = Get-Partition -DiskNumber $disk.Number -PartitionNumber $script:targetEsp.PartitionNumber
-    $data = Get-Partition -DiskNumber $disk.Number -PartitionNumber $script:targetData.PartitionNumber
-    $fat = Read-Sector $esp.Offset
-    $ntfs = Read-Sector $data.Offset
-    if ([Text.Encoding]::ASCII.GetString($fat,82,8) -cne 'FAT32   ' -or
-        [Text.Encoding]::ASCII.GetString($ntfs,3,8) -cne 'NTFS    ') {
-        throw 'USB boot sector signatures changed.'
-    }
-    $bootUuid = [BitConverter]::ToUInt32($fat,67).ToString('X8').Insert(4,'-')
-    $dataUuid = [BitConverter]::ToUInt64($ntfs,72).ToString('X16')
-    Add-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber -AccessPath $dataMount
-    $dataMounted = $true
-    $legacyDirectory = Join-Path $dataMount 'perfect-backup'
-    $crispawnDirectory = Join-Path $dataMount 'crispawn'
-    foreach ($directory in @($legacyDirectory, $crispawnDirectory)) {
-        if (Test-Path -LiteralPath $directory) {
-            $entry = Get-Item -LiteralPath $directory -Force
-            if (!$entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw 'USB data directory is not a regular directory.'
+    $names = @()
+    $entries = [Collections.Generic.List[string]]::new()
+    [UInt64]$bytes = 0
+    if ($backups) {
+        $names = @([IO.Directory]::GetFileSystemEntries($backups) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($backups)
+        while ($pending.Count -gt 0) {
+            foreach ($item in ([IO.DirectoryInfo]::new($pending.Pop())).GetFileSystemInfos()) {
+                $relative = $item.FullName.Substring($backups.Length)
+                if ($item -is [IO.DirectoryInfo]) {
+                    $entries.Add('d|' + $relative + '|' + $item.LastWriteTimeUtc.Ticks)
+                    if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item.FullName) }
+                } else {
+                    $entries.Add('f|' + $relative + '|' + $item.Length + '|' + $item.LastWriteTimeUtc.Ticks)
+                    $bytes += [UInt64]$item.Length
+                }
             }
         }
     }
-    if ((Test-Path -LiteralPath $legacyDirectory) -and (Test-Path -LiteralPath $crispawnDirectory)) {
-        throw 'Both legacy and CRISPAWN data directories exist; refusing to merge them.'
+    $sorted = $entries.ToArray()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sorted -join "`n")))).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    return [ordered]@{
+        backups = $names
+        backup_count = $names.Count
+        backup_bytes = $bytes
+        entry_count = $sorted.Count
+        listing_sha256 = $digest
     }
-    Add-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetEsp.PartitionNumber -AccessPath $mount
-    $mounted = $true
-    Report-Progress 'writingIso' 25
-    $isoName = Install-BootIso $mount
-    $isoTarget = Join-Path $mount $isoName
-    Report-Progress 'verifyingIso' 73
-    if ((FileHash $isoTarget) -cne $request.iso_sha256) { throw 'ISO media readback mismatch.' }
-    Report-Progress 'verifyingIso' 82
-    foreach ($folder in @('EFI\BOOT','EFI\debian','boot\grub')) {
-        $null = [IO.Directory]::CreateDirectory((Join-Path $mount $folder))
+}
+# What must not change when only the boot ISO is updated.
+function Get-NtfsSnapshot([string]$dataMount) {
+    $disk = Assert-Target
+    $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $script:targetData.PartitionNumber -ErrorAction Stop
+    $sector = Read-Sector $partition.Offset
+    $listing = Get-BackupListing $dataMount
+    return [ordered]@{
+        partition_number = [int]$partition.PartitionNumber
+        partition_offset = [UInt64]$partition.Offset
+        partition_bytes = [UInt64]$partition.Size
+        volume_serial = [BitConverter]::ToUInt64($sector,72).ToString('X16')
+        backups = $listing.backups
+        backup_count = $listing.backup_count
+        backup_bytes = $listing.backup_bytes
+        entry_count = $listing.entry_count
+        listing_sha256 = $listing.listing_sha256
     }
-    $files = @{
-        'EFI\BOOT\BOOTX64.EFI' = 'shimx64.efi'
-        'EFI\BOOT\grubx64.efi' = 'grubx64.efi'
-        'EFI\BOOT\mmx64.efi' = 'mmx64.efi'
+}
+# The write itself, after the request, inputs and privileges are checked.
+function Invoke-UsbWrite {
+    $reportDir = [IO.Path]::GetFullPath([string]$request.report_dir)
+    if (!(Test-Path -LiteralPath $reportDir -PathType Container)) { throw 'Report directory changed.' }
+    if (!$initialize -and (Get-DataVolumeDirty)) {
+        throw 'USB_NTFS_DIRTY: The existing backup volume needs repair or explicit reinitialization before writing.'
     }
-    $bootCount = 0
-    foreach ($entry in $files.GetEnumerator()) {
-        Report-Progress 'writingBoot' (84 + $bootCount * 3)
-        $null = Assert-Target
-        $destination = Join-Path $mount $entry.Key
-        Copy-Item -LiteralPath (Join-Path $request.efi_dir $entry.Value) -Destination $destination -Force -ErrorAction Stop
-        if ((FileHash $destination) -cne $request.efi_sha256.PSObject.Properties[$entry.Value].Value) {
-            throw 'EFI media readback mismatch.'
+    Report-Progress 'preparing' 20
+    $resultPath = Join-Path $reportDir 'result.json'
+    if (Test-Path -LiteralPath $resultPath) { throw 'USB result already exists.' }
+    $mount = Join-Path $reportDir 'esp'
+    if (Test-Path -LiteralPath $mount) { throw 'ESP mount directory already exists.' }
+    $null = New-Item -ItemType Directory -Path $mount -ErrorAction Stop
+    $mounted = $false
+    $dataMount = Join-Path $reportDir 'data'
+    if (Test-Path -LiteralPath $dataMount) { throw 'Data mount directory already exists.' }
+    $null = New-Item -ItemType Directory -Path $dataMount -ErrorAction Stop
+    $dataMounted = $false
+    try {
+        Assert-Inputs
+        if ($initialize) {
+            Initialize-SelectedUsb
         }
-        $bootCount++
-    }
-    Report-Progress 'writingBoot' 93
-    $cfg = @"
+        $disk = Assert-Target
+        $esp = Get-Partition -DiskNumber $disk.Number -PartitionNumber $script:targetEsp.PartitionNumber
+        $data = Get-Partition -DiskNumber $disk.Number -PartitionNumber $script:targetData.PartitionNumber
+        $fat = Read-Sector $esp.Offset
+        $ntfs = Read-Sector $data.Offset
+        if ([Text.Encoding]::ASCII.GetString($fat,82,8) -cne 'FAT32   ' -or
+            [Text.Encoding]::ASCII.GetString($ntfs,3,8) -cne 'NTFS    ') {
+            throw 'USB boot sector signatures changed.'
+        }
+        $bootUuid = [BitConverter]::ToUInt32($fat,67).ToString('X8').Insert(4,'-')
+        $dataUuid = [BitConverter]::ToUInt64($ntfs,72).ToString('X16')
+        Add-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber -AccessPath $dataMount
+        $dataMounted = $true
+        $legacyDirectory = Join-Path $dataMount 'perfect-backup'
+        $crispawnDirectory = Join-Path $dataMount 'crispawn'
+        foreach ($directory in @($legacyDirectory, $crispawnDirectory)) {
+            if (Test-Path -LiteralPath $directory) {
+                $entry = Get-Item -LiteralPath $directory -Force
+                if (!$entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'USB data directory is not a regular directory.'
+                }
+            }
+        }
+        if ((Test-Path -LiteralPath $legacyDirectory) -and (Test-Path -LiteralPath $crispawnDirectory)) {
+            throw 'Both legacy and CRISPAWN data directories exist; refusing to merge them.'
+        }
+        $previousLabel = [string](Get-VolumeWithRetry (Get-Partition -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber)).FileSystemLabel
+        $ntfsBefore = if ($initialize) { $null } else { Get-NtfsSnapshot $dataMount }
+        Add-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetEsp.PartitionNumber -AccessPath $mount
+        $mounted = $true
+        Report-Progress 'writingIso' 25
+        $isoName = Install-BootIso $mount
+        $isoTarget = Join-Path $mount $isoName
+        Report-Progress 'verifyingIso' 73
+        if ((FileHash $isoTarget) -cne $request.iso_sha256) { throw 'ISO media readback mismatch.' }
+        Report-Progress 'verifyingIso' 82
+        foreach ($folder in @('EFI\BOOT','EFI\debian','boot\grub')) {
+            $null = [IO.Directory]::CreateDirectory((Join-Path $mount $folder))
+        }
+        $files = @{
+            'EFI\BOOT\BOOTX64.EFI' = 'shimx64.efi'
+            'EFI\BOOT\grubx64.efi' = 'grubx64.efi'
+            'EFI\BOOT\mmx64.efi' = 'mmx64.efi'
+        }
+        $bootCount = 0
+        foreach ($entry in $files.GetEnumerator()) {
+            Report-Progress 'writingBoot' (84 + $bootCount * 3)
+            $null = Assert-Target
+            $destination = Join-Path $mount $entry.Key
+            Copy-Item -LiteralPath (Join-Path $request.efi_dir $entry.Value) -Destination $destination -Force -ErrorAction Stop
+            if ((FileHash $destination) -cne $request.efi_sha256.PSObject.Properties[$entry.Value].Value) {
+                throw 'EFI media readback mismatch.'
+            }
+            $bootCount++
+        }
+        Report-Progress 'writingBoot' 93
+        $cfg = @"
 echo PB_USB_GRUB_START uuid=$bootUuid iso=$isoName
 search --no-floppy --fs-uuid --set=pbroot $bootUuid
 loopback loop (`$pbroot)/$isoName
@@ -322,78 +424,106 @@ boot
 echo PB_USB_BOOT_FAILED
 sleep 30
 "@
-    foreach ($path in @('EFI\BOOT\grub.cfg','EFI\debian\grub.cfg','boot\grub\grub.cfg')) {
-        $null = Assert-Target
-        $destination = Join-Path $mount $path
-        [IO.File]::WriteAllText($destination,$cfg,[Text.Encoding]::ASCII)
-        if ([IO.File]::ReadAllText($destination) -cne $cfg) { throw 'GRUB media readback mismatch.' }
-    }
-    Report-Progress 'verifyingFinal' 95
-    if ((FileHash $isoTarget) -cne $request.iso_sha256) { throw 'Final ISO readback mismatch.' }
-    # A settings file on the ESP would silently override the settings embedded in this ISO.
-    $removedEspSettings = @(Remove-EspSettings $mount)
-    if (Test-Path -LiteralPath $legacyDirectory) {
-        $null = Assert-Target
-        Move-Item -LiteralPath $legacyDirectory -Destination $crispawnDirectory -ErrorAction Stop
-    } elseif (!(Test-Path -LiteralPath $crispawnDirectory)) {
-        $null = Assert-Target
-        $null = New-Item -ItemType Directory -Path $crispawnDirectory -ErrorAction Stop
-    }
-    $dataVolume = Get-Volume -Partition (Get-Partition -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber)
-    if ($dataVolume.FileSystemLabel -cne 'CRISPAWN') {
-        Set-Volume -InputObject $dataVolume -NewFileSystemLabel CRISPAWN
-    }
-    if ((Get-Volume -Partition (Get-Partition -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber)).FileSystemLabel -cne 'CRISPAWN' -or
-        !(Test-Path -LiteralPath $crispawnDirectory -PathType Container)) {
-        throw 'CRISPAWN data volume rename could not be verified.'
-    }
-    $finalResult = [ordered]@{
-        schema_version = 1
-        disk_number = [int]$request.disk_number
-        disk_unique_id = [string]$request.disk_unique_id
-        disk_bytes = [UInt64]$request.disk_bytes
-        boot_uuid = $bootUuid
-        data_uuid = $dataUuid
-        iso_name = $isoName
-        iso_sha256 = [string]$request.iso_sha256
-        removed_esp_settings = $removedEspSettings
-        network_profile = 'none'
-        ntfs_preserved = !$initialize
-        data_volume_label = 'CRISPAWN'
-        data_directory = 'crispawn'
-        readback_verified = $true
-        ntfs_dirty_verified = $true
-    }
-} catch {
-    [IO.File]::WriteAllText((Join-Path $reportDir 'failure.txt'),
-        $_.Exception.Message, [Text.UTF8Encoding]::new($false))
-    throw
-} finally {
-    try {
-        if ($dataMounted) {
-            Remove-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber -AccessPath $dataMount
+        foreach ($path in @('EFI\BOOT\grub.cfg','EFI\debian\grub.cfg','boot\grub\grub.cfg')) {
+            $null = Assert-Target
+            $destination = Join-Path $mount $path
+            [IO.File]::WriteAllText($destination,$cfg,[Text.Encoding]::ASCII)
+            if ([IO.File]::ReadAllText($destination) -cne $cfg) { throw 'GRUB media readback mismatch.' }
         }
+        Report-Progress 'verifyingFinal' 95
+        if ((FileHash $isoTarget) -cne $request.iso_sha256) { throw 'Final ISO readback mismatch.' }
+        # A settings file on the ESP would silently override the settings embedded in this ISO.
+        $removedEspSettings = @(Remove-EspSettings $mount)
+        if (Test-Path -LiteralPath $legacyDirectory) {
+            $null = Assert-Target
+            Move-Item -LiteralPath $legacyDirectory -Destination $crispawnDirectory -ErrorAction Stop
+        } elseif (!(Test-Path -LiteralPath $crispawnDirectory)) {
+            $null = Assert-Target
+            $null = New-Item -ItemType Directory -Path $crispawnDirectory -ErrorAction Stop
+        }
+        $dataVolume = Get-Volume -Partition (Get-Partition -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber)
+        if ($dataVolume.FileSystemLabel -cne 'CRISPAWN') {
+            Set-Volume -InputObject $dataVolume -NewFileSystemLabel CRISPAWN
+        }
+        if ((Get-Volume -Partition (Get-Partition -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber)).FileSystemLabel -cne 'CRISPAWN' -or
+            !(Test-Path -LiteralPath $crispawnDirectory -PathType Container)) {
+            throw 'CRISPAWN data volume rename could not be verified.'
+        }
+        $ntfsPreservation = $null
+        if (!$initialize) {
+            $ntfsAfter = Get-NtfsSnapshot $dataMount
+            $changed = @($ntfsBefore.Keys | Where-Object {
+                (ConvertTo-Json -InputObject $ntfsBefore[$_] -Compress) -cne (ConvertTo-Json -InputObject $ntfsAfter[$_] -Compress)
+            })
+            if ($changed.Count -gt 0) {
+                throw ('USB_NTFS_CHANGED: The NTFS data area changed during the boot ISO update (' + ($changed -join ', ') + ').')
+            }
+            $ntfsPreservation = [ordered]@{ verified = $true }
+            foreach ($key in $ntfsAfter.Keys) { $ntfsPreservation[$key] = $ntfsAfter[$key] }
+            $ntfsPreservation['previous_volume_label'] = $previousLabel
+        }
+        $finalResult = [ordered]@{
+            schema_version = 1
+            disk_number = [int]$request.disk_number
+            disk_unique_id = [string]$request.disk_unique_id
+            disk_bytes = [UInt64]$request.disk_bytes
+            boot_uuid = $bootUuid
+            data_uuid = $dataUuid
+            iso_name = $isoName
+            iso_sha256 = [string]$request.iso_sha256
+            removed_esp_settings = $removedEspSettings
+            network_profile = 'none'
+            ntfs_preserved = !$initialize
+            ntfs_preservation = $ntfsPreservation
+            data_volume_label = 'CRISPAWN'
+            data_directory = 'crispawn'
+            readback_verified = $true
+            ntfs_dirty_verified = $true
+        }
+    } catch {
+        [IO.File]::WriteAllText((Join-Path $reportDir 'failure.txt'),
+            $_.Exception.Message, [Text.UTF8Encoding]::new($false))
+        throw
     } finally {
-        if ($mounted) {
-            Remove-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetEsp.PartitionNumber -AccessPath $mount
+        try {
+            if ($dataMounted) {
+                Remove-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber -AccessPath $dataMount
+            }
+        } finally {
+            if ($mounted) {
+                Remove-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetEsp.PartitionNumber -AccessPath $mount
+            }
         }
     }
-}
-if (!(Wait-DataVolumeClean)) {
-    if (!$initialize) {
-        throw 'USB_NTFS_DIRTY: The backup volume became dirty during writing. Repair it in Windows before use.'
-    }
-    # Only a newly formatted, empty data volume may be repaired automatically.
-    $null = Assert-Target
-    $newData = Get-Partition -DiskNumber $request.disk_number -PartitionNumber $script:targetData.PartitionNumber -ErrorAction Stop
-    $newVolume = Get-Volume -Partition $newData -ErrorAction Stop
-    $null = Repair-Volume -InputObject $newVolume -OfflineScanAndFix -ErrorAction Stop
     if (!(Wait-DataVolumeClean)) {
-        throw 'USB_NTFS_DIRTY: Newly formatted data volume is still dirty after repair.'
+        if (!$initialize) {
+            throw 'USB_NTFS_DIRTY: The backup volume became dirty during writing. Repair it in Windows before use.'
+        }
+        # Only a newly formatted, empty data volume may be repaired automatically.
+        $null = Assert-Target
+        $newData = Get-Partition -DiskNumber $request.disk_number -PartitionNumber $script:targetData.PartitionNumber -ErrorAction Stop
+        $newVolume = Get-Volume -Partition $newData -ErrorAction Stop
+        $null = Repair-Volume -InputObject $newVolume -OfflineScanAndFix -ErrorAction Stop
+        if (!(Wait-DataVolumeClean)) {
+            throw 'USB_NTFS_DIRTY: Newly formatted data volume is still dirty after repair.'
+        }
     }
+    [IO.File]::WriteAllText($resultPath, ($finalResult | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    Report-Progress 'verifyingFinal' 99
 }
-[IO.File]::WriteAllText($resultPath, ($finalResult | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
-Report-Progress 'verifyingFinal' 99
+Assert-Inputs
+$disk = if ($initialize) { Assert-Identity $true } else { Assert-Target }
+if ($initialize) { $null = Assert-EraseAllowed $disk }
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($Preflight) { Write-Output 'USB_PREFLIGHT_OK'; return }
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($Elevated) { throw 'USB writer did not receive administrator privileges.' }
+    Report-Progress 'awaitingApproval' 18
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -RequestPath "' + $RequestPath + '" -Elevated'
+    $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    exit $child.ExitCode
+}
+Invoke-UsbWrite
 } catch {
     $failure = $_.Exception.Message
     try {

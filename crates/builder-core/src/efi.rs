@@ -3,14 +3,15 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::fat12;
-use crate::image::Writer;
+use crate::image::{ReleaseSupport, Writer, release_support};
 
 const PINS: &str = include_str!("../../../data/debian-base-boot.json");
 const KERNEL_LIMIT: u64 = 32 * 1024 * 1024;
@@ -31,6 +32,42 @@ pub fn extract_for_iso(
     progress: impl FnMut(u8),
 ) -> Result<String, String> {
     extract(iso, output, progress, false)
+}
+
+/// An ISO file chosen on this PC instead of the GitHub release.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalIso {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub support: ReleaseSupport,
+}
+
+/// Verify a local ISO the same way as `efi-extract`: its kernel and signed shim,
+/// GRUB and MokManager must match the built-in pins, and it must carry the
+/// CRISPAWN USB data layout. The version comes from release-capabilities.json.
+pub fn verify_local_iso(iso: &Path) -> Result<LocalIso, String> {
+    let path = iso.canonicalize().map_err(|e| e.to_string())?;
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let sha256 = extract_for_iso(&path, &scratch.path().join("efi"), |_| {})?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("local.iso")
+        .to_owned();
+    let mut support = release_support(&path, file_name)?;
+    if let Some(release_id) = &support.release_id {
+        support.tag = release_id.clone();
+    }
+    // The ISO must not change between this check and its use.
+    if Writer::base_digest(&path)? != sha256 {
+        return Err("The ISO changed while it was being checked.".into());
+    }
+    Ok(LocalIso {
+        path,
+        sha256,
+        support,
+    })
 }
 
 /// Use only after `release::latest_iso` has authenticated the official GitHub
@@ -204,5 +241,44 @@ mod tests {
         let output = temporary.path().join("efi");
         assert!(extract_for_iso(&iso, &output, |_| {}).is_err());
         assert!(!output.exists());
+        assert!(super::verify_local_iso(&iso).is_err());
+    }
+
+    /// Set CRISPAWN_LOCAL_ISO_FIXTURE to a CRISPAWN community ISO to run this test.
+    #[test]
+    fn local_iso_accepts_pinned_release_and_rejects_changed_boot_files() {
+        let Some(path) = std::env::var_os("CRISPAWN_LOCAL_ISO_FIXTURE") else {
+            return;
+        };
+        let local = super::verify_local_iso(std::path::Path::new(&path)).unwrap();
+        assert_eq!(local.sha256.len(), 64);
+        assert!(
+            local.support.config_versions.contains(&1)
+                || local.support.config_versions.contains(&2)
+        );
+        let original = std::fs::read(&path).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        // Change one byte inside the kernel, then inside GRUB; each must be rejected.
+        let efi = temporary.path().join("efi");
+        super::extract_for_iso(std::path::Path::new(&path), &efi, |_| {}).unwrap();
+        let kernel = super::extract_entry(
+            std::path::Path::new(&path),
+            "boot/bzImage",
+            super::KERNEL_LIMIT,
+        )
+        .unwrap();
+        let grub = std::fs::read(efi.join("grubx64.efi")).unwrap();
+        for (member, expected) in [(&kernel, "kernel"), (&grub, "grubx64.efi")] {
+            let start = original
+                .windows(4096)
+                .position(|window| window == &member[..4096])
+                .unwrap();
+            let mut bytes = original.clone();
+            bytes[start + 3000] ^= 0xff;
+            let changed = temporary.path().join(format!("changed-{expected}.iso"));
+            std::fs::write(&changed, bytes).unwrap();
+            let error = super::verify_local_iso(&changed).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }
