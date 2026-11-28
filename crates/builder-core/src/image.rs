@@ -20,10 +20,12 @@ const ISO_LIMIT: u64 = 100_000_000;
 
 pub struct Writer;
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseSupport {
     pub tag: String,
+    /// `release_id` from the ISO's release-capabilities.json; absent in older releases.
+    pub release_id: Option<String>,
     pub config_versions: Vec<u64>,
     pub capabilities: Vec<String>,
 }
@@ -36,12 +38,18 @@ pub fn release_support(source: &Path, tag: String) -> Result<ReleaseSupport, Str
     let image = Image::open(source)?;
     let archive = Archive::read_xz(image.read_file("boot/initrd")?)?;
     let (versions, capabilities) = release_capabilities(&archive)?;
+    // release_capabilities has validated the document and its release_id.
+    let release_id = archive
+        .get(CAPABILITIES)
+        .and_then(|entry| serde_json::from_slice::<Value>(&entry.data).ok())
+        .and_then(|document| document["release_id"].as_str().map(str::to_owned));
     let mut config_versions: Vec<_> = versions.into_iter().collect();
     config_versions.sort_unstable();
     let mut capabilities: Vec<_> = capabilities.unwrap_or_default().into_iter().collect();
     capabilities.sort();
     Ok(ReleaseSupport {
         tag,
+        release_id,
         config_versions,
         capabilities,
     })

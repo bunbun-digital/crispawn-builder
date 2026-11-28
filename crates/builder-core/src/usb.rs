@@ -15,6 +15,76 @@ use crate::image::Writer;
 const HELPER: &str = include_str!("usb_writer.ps1");
 const MIN_USB_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Read-only PowerShell helpers shared by the USB inventory and the data summary.
+/// A volume is recognized as CRISPAWN by its label or by a crispawn\ or
+/// perfect-backup\ directory at its root. A data volume that cannot be read, after
+/// retries, is reported as undetermined rather than as free to initialize.
+const INSPECT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$MsrType = '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
+$EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+$DataType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
+function Get-LayoutStamp($disk, $parts) {
+    return [string]$disk.PartitionStyle + '|' + (($parts | ForEach-Object {
+        [string]$_.PartitionNumber + ':' + [string]$_.Offset + ':' + [string]$_.Size + ':' + [string]$_.GptType + ':' + [string]$_.MbrType
+    }) -join '|')
+}
+function Get-VolumeWithRetry($partition) {
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $volume = Get-Volume -Partition $partition -ErrorAction SilentlyContinue
+        if ($volume) { return $volume }
+        Start-Sleep -Milliseconds 400
+    }
+    return $null
+}
+# 'label', 'directory', 'none', or 'unknown' when an NTFS root cannot be read.
+function Get-CrispawnVolumeState($volume) {
+    if ([string]$volume.FileSystem -ne 'NTFS') { return 'none' }
+    if ([string]$volume.FileSystemLabel -in @('CRISPAWN','PERFECTBACKUP')) { return 'label' }
+    try {
+        if (!$volume.Path) { return 'unknown' }
+        $names = @([IO.Directory]::GetFileSystemEntries([string]$volume.Path) | ForEach-Object { [IO.Path]::GetFileName($_) })
+    } catch { return 'unknown' }
+    if (@($names | Where-Object { $_ -in @('crispawn','perfect-backup') }).Count -gt 0) { return 'directory' }
+    return 'none'
+}
+# Fixed USB disks initialized by Windows carry a Microsoft Reserved partition first.
+function Get-LayoutParts($disk, $parts) {
+    $layoutParts = @($parts)
+    if ($layoutParts.Count -eq 3 -and $layoutParts[0].GptType -ieq $MsrType -and $layoutParts[0].Size -le 128MB) {
+        $layoutParts = @($layoutParts[1], $layoutParts[2])
+    }
+    if ($disk.PartitionStyle -eq 'GPT' -and $layoutParts.Count -eq 2 -and
+        $layoutParts[0].GptType -ieq $EspType -and $layoutParts[0].Size -eq 256MB -and
+        $layoutParts[1].GptType -ieq $DataType) {
+        return $layoutParts
+    }
+    return $null
+}
+function Test-DataPartition($part) {
+    return [string]$part.GptType -ieq $DataType -or [string]$part.MbrType -eq '7'
+}
+function Get-CrispawnDiskState($disk, $parts) {
+    $state = [ordered]@{ prepared = $false; labelChanged = $false; crispawnData = $false; undetermined = $false; volume = $null; partition = $null }
+    $layoutParts = Get-LayoutParts $disk $parts
+    foreach ($part in @($parts | Where-Object { Test-DataPartition $_ })) {
+        $volume = Get-VolumeWithRetry $part
+        $kind = if ($volume) { Get-CrispawnVolumeState $volume } else { 'unknown' }
+        if ($kind -eq 'unknown') { $state.undetermined = $true; continue }
+        if ($kind -eq 'none') { continue }
+        $state.crispawnData = $true
+        if (!$state.volume) { $state.volume = $volume; $state.partition = $part }
+        if ($layoutParts -and $part.PartitionNumber -eq $layoutParts[1].PartitionNumber) {
+            $state.prepared = $true
+            $state.labelChanged = $kind -eq 'directory'
+            $state.volume = $volume
+            $state.partition = $part
+        }
+    }
+    return $state
+}
+"#;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedUsbDisk {
@@ -36,9 +106,26 @@ pub struct UsbDisk {
     pub size_bytes: u64,
     pub drive_letter: Option<String>,
     pub layout_stamp: String,
+    /// The CRISPAWN layout: only the boot ISO is replaced and the NTFS data area is kept.
     pub prepared: bool,
+    /// Prepared, but the NTFS label was renamed; recognized by its data directory.
+    pub label_changed: bool,
+    /// Some NTFS volume on this disk carries a CRISPAWN label or data directory.
+    /// Erasing such a disk needs explicit reinitialization.
+    pub crispawn_data: bool,
     pub eligible: bool,
     pub issue: Option<String>,
+}
+
+/// The NTFS data area as read at confirmation time, without mounting or writing.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSummary {
+    pub volume_label: String,
+    pub volume_bytes: u64,
+    pub free_bytes: u64,
+    pub backup_count: u64,
+    pub backup_bytes: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -91,45 +178,35 @@ pub fn list_usb() -> Result<Vec<UsbDisk>, String> {
     }
     // Read-only inventory. BusType USB includes USB HDDs and SSDs as well as flash media.
     // The elevated helper rechecks identity, layout and safety state before mutation.
-    let script = r#"
+    let script = format!(
+        "{INSPECT}{}",
+        r#"
 $items = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
     $disk = $_
     $parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue | Sort-Object PartitionNumber)
-    $layout = [string]$disk.PartitionStyle + '|' + (($parts | ForEach-Object {
-        [string]$_.PartitionNumber + ':' + [string]$_.Offset + ':' + [string]$_.Size + ':' + [string]$_.GptType + ':' + [string]$_.MbrType
-    }) -join '|')
     $letters = @($parts | ForEach-Object { Get-Volume -Partition $_ -ErrorAction SilentlyContinue } | Where-Object DriveLetter | ForEach-Object { [string]$_.DriveLetter + ':' })
-    $prepared = $false
-    # Fixed USB disks initialized by Windows carry a Microsoft Reserved partition first.
-    $layoutParts = $parts
-    if ($parts.Count -eq 3 -and $parts[0].GptType -ieq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' -and $parts[0].Size -le 128MB) {
-        $layoutParts = @($parts[1], $parts[2])
-    }
-    if ($disk.PartitionStyle -eq 'GPT' -and $layoutParts.Count -eq 2 -and
-        $layoutParts[0].GptType -ieq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -and
-        $layoutParts[0].Size -eq 256MB -and
-        $layoutParts[1].GptType -ieq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}') {
-        $volume = Get-Volume -Partition $layoutParts[1] -ErrorAction SilentlyContinue
-        $prepared = $volume -and $volume.FileSystem -eq 'NTFS' -and $volume.FileSystemLabel -in @('CRISPAWN','PERFECTBACKUP')
-    }
+    $state = Get-CrispawnDiskState $disk $parts
     $issue = $null
     if ($disk.IsBoot -or $disk.IsSystem) { $issue = 'system' }
     elseif ($disk.IsOffline) { $issue = 'offline' }
     elseif ($disk.IsReadOnly) { $issue = 'readOnly' }
     elseif ($disk.Size -lt 536870912) { $issue = 'tooSmall' }
     elseif (!$disk.Path -and !$disk.UniqueId -and !$disk.SerialNumber) { $issue = 'noIdentity' }
+    elseif ($state.undetermined) { $issue = 'undetermined' }
     [pscustomobject]@{
         diskNumber = [int]$disk.Number; friendlyName = [string]$disk.FriendlyName
         uniqueId = [string]$disk.UniqueId; diskPath = [string]$disk.Path
         serialNumber = [string]$disk.SerialNumber; sizeBytes = [UInt64]$disk.Size
         driveLetter = if ($letters.Count) { $letters -join ', ' } else { $null }
-        layoutStamp = $layout; prepared = [bool]$prepared
+        layoutStamp = (Get-LayoutStamp $disk $parts); prepared = [bool]$state.prepared
+        labelChanged = [bool]$state.labelChanged; crispawnData = [bool]$state.crispawnData
         eligible = !$issue; issue = $issue
     }
 }); ConvertTo-Json -InputObject $items -Compress
-"#;
+"#
+    );
     let result = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map_err(|e| e.to_string())?;
     if !result.status.success() {
@@ -139,6 +216,71 @@ $items = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
         ));
     }
     serde_json::from_slice(&result.stdout).map_err(|_| "Invalid USB inventory".into())
+}
+
+/// Count the backups on a disk's CRISPAWN NTFS volume and read its usage, read-only.
+/// Fails when the disk changed since it was listed or holds no CRISPAWN volume.
+pub fn data_summary(disk: &UsbDisk) -> Result<DataSummary, String> {
+    if !cfg!(windows) {
+        return Err("USB inspection requires Windows".into());
+    }
+    let identity = serde_json::to_string(&json!({
+        "number": disk.disk_number,
+        "unique_id": disk.unique_id,
+        "layout": disk.layout_stamp,
+    }))
+    .map_err(|e| e.to_string())?;
+    let script = format!(
+        "{INSPECT}$target = '{}' | ConvertFrom-Json\n{}",
+        identity.replace('\'', "''"),
+        r#"
+$disk = Get-Disk -Number ([int]$target.number)
+$parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue | Sort-Object PartitionNumber)
+if ([string]$disk.UniqueId -cne [string]$target.unique_id -or (Get-LayoutStamp $disk $parts) -cne [string]$target.layout) {
+    throw 'Selected USB identity or layout changed. Refresh the USB list.'
+}
+$state = Get-CrispawnDiskState $disk $parts
+if ($state.undetermined -or !$state.volume) { throw 'The CRISPAWN data volume could not be read.' }
+$root = [string]$state.volume.Path
+$backups = $null
+foreach ($name in @('crispawn','perfect-backup')) {
+    $candidate = [IO.Path]::Combine($root, $name, 'backups')
+    if ([IO.Directory]::Exists($candidate)) { $backups = $candidate; break }
+}
+[UInt64]$count = 0
+[UInt64]$bytes = 0
+if ($backups) {
+    $count = @([IO.Directory]::GetFileSystemEntries($backups)).Count
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($backups)
+    while ($pending.Count -gt 0) {
+        foreach ($item in ([IO.DirectoryInfo]::new($pending.Pop())).GetFileSystemInfos()) {
+            if ($item -is [IO.DirectoryInfo]) {
+                if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item.FullName) }
+            } else { $bytes += [UInt64]$item.Length }
+        }
+    }
+}
+[pscustomobject]@{
+    volumeLabel = [string]$state.volume.FileSystemLabel
+    volumeBytes = [UInt64]$state.volume.Size
+    freeBytes = [UInt64]$state.volume.SizeRemaining
+    backupCount = $count
+    backupBytes = $bytes
+} | ConvertTo-Json -Compress
+"#
+    );
+    let result = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(format!(
+            "Could not read the USB data area: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&result.stdout).map_err(|_| "Invalid USB data summary".into())
 }
 
 fn ordinary_windows_path(path: &Path) -> Result<std::path::PathBuf, String> {
@@ -230,6 +372,8 @@ pub fn install_selected(
         || current.size_bytes != disk.size_bytes
         || current.layout_stamp != disk.layout_stamp
         || current.prepared != disk.prepared
+        || current.label_changed != disk.label_changed
+        || current.crispawn_data != disk.crispawn_data
         || !current.eligible
     {
         return Err("Selected USB identity or layout changed. Refresh the USB list.".into());
@@ -349,6 +493,8 @@ fn install_media(
         request["serial_number"] = json!(disk.serial_number);
         request["layout_stamp"] = json!(disk.layout_stamp);
         request["initialize"] = json!(!disk.prepared || reinitialize);
+        // The writer refuses to clear CRISPAWN data unless reinitialization was chosen.
+        request["erase_crispawn_data"] = json!(reinitialize);
     }
     let request_path = report_dir.join("request.json");
     let helper_path = report_dir.join("usb_writer.ps1");
@@ -418,6 +564,8 @@ fn install_media(
     {
         return Err("USB result verification failed".into());
     }
+    let preserving = request["initialize"] != true;
+    check_ntfs_preservation(&value, preserving)?;
     let removed = removed_esp_settings(&value)?;
     if !removed.is_empty() {
         println!(
@@ -440,6 +588,31 @@ fn removed_esp_settings(result: &Value) -> Result<Vec<String>, String> {
             _ => Err("USB result verification failed".to_owned()),
         })
         .collect()
+}
+
+/// A boot ISO update must report the NTFS data area as unchanged.
+fn check_ntfs_preservation(result: &Value, preserving: bool) -> Result<(), String> {
+    let record = &result["ntfs_preservation"];
+    if !preserving {
+        return if result["ntfs_preserved"] == false && record.is_null() {
+            Ok(())
+        } else {
+            Err("USB result verification failed".into())
+        };
+    }
+    let backups = record["backups"].as_array();
+    if result["ntfs_preserved"] != true
+        || record["verified"] != true
+        || record["partition_offset"].as_u64().is_none()
+        || record["partition_bytes"].as_u64().is_none()
+        || !record["volume_serial"].as_str().is_some_and(|serial| {
+            serial.len() == 16 && serial.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        || backups.is_none_or(|list| Some(list.len() as u64) != record["backup_count"].as_u64())
+    {
+        return Err("USB result does not confirm that the NTFS data area was preserved".into());
+    }
+    Ok(())
 }
 
 fn read_progress(path: &Path) -> Option<UsbProgress> {
@@ -531,5 +704,52 @@ mod tests {
         let error = check_new_report_dir(existing.path()).unwrap_err();
         assert!(error.contains(&existing.path().display().to_string()));
         assert!(check_new_report_dir(&existing.path().join("new-report")).is_ok());
+    }
+
+    fn preserved_result() -> Value {
+        json!({
+            "ntfs_preserved": true,
+            "ntfs_preservation": {
+                "verified": true,
+                "partition_offset": 269484032u64,
+                "partition_bytes": 3000000000000u64,
+                "volume_serial": "1122334455667788",
+                "backups": ["2026-11-01-pc1", "2026-11-20-pc2"],
+                "backup_count": 2
+            }
+        })
+    }
+
+    #[test]
+    fn iso_update_requires_a_verified_ntfs_record() {
+        assert!(check_ntfs_preservation(&preserved_result(), true).is_ok());
+        for broken in [
+            json!({"ntfs_preserved": true, "ntfs_preservation": null}),
+            {
+                let mut value = preserved_result();
+                value["ntfs_preservation"]["verified"] = json!(false);
+                value
+            },
+            {
+                let mut value = preserved_result();
+                value["ntfs_preservation"]["backup_count"] = json!(3);
+                value
+            },
+            {
+                let mut value = preserved_result();
+                value["ntfs_preservation"]["volume_serial"] = json!("serial");
+                value
+            },
+        ] {
+            assert!(check_ntfs_preservation(&broken, true).is_err());
+        }
+    }
+
+    #[test]
+    fn initialization_reports_no_preserved_ntfs() {
+        let initialized = json!({"ntfs_preserved": false, "ntfs_preservation": null});
+        assert!(check_ntfs_preservation(&initialized, false).is_ok());
+        assert!(check_ntfs_preservation(&initialized, true).is_err());
+        assert!(check_ntfs_preservation(&preserved_result(), false).is_err());
     }
 }

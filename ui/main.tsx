@@ -11,13 +11,20 @@ import "./styles.css";
 type Language = keyof typeof strings;
 type Step = 0 | 1 | 2 | 3 | 4;
 type UsbDisk = { diskNumber: number; friendlyName: string; uniqueId: string; diskPath: string; serialNumber: string;
-  sizeBytes: number; driveLetter: string | null; layoutStamp: string; prepared: boolean; eligible: boolean;
-  issue: keyof typeof strings.ja.usbIssue | null };
+  sizeBytes: number; driveLetter: string | null; layoutStamp: string; prepared: boolean; labelChanged: boolean;
+  crispawnData: boolean; eligible: boolean; issue: keyof typeof strings.ja.usbIssue | null };
 type InternalDisk = { diskNumber: number; friendlyName: string; sizeBytes: number; busType: string };
 type UsbPhase = keyof typeof strings.ja.usbProgress;
 type UsbProgress = { phase: UsbPhase; percent: number };
 type UsbWritten = { releaseVersion: string; removedEspSettings: string[] };
-type ReleaseSupport = { tag: string; configVersions: number[]; capabilities: string[] };
+type ReleaseSupport = { tag: string; releaseId: string | null; configVersions: number[]; capabilities: string[] };
+type LocalIso = { path: string; sha256: string; support: ReleaseSupport };
+type DataSummary = { volumeLabel: string; volumeBytes: number; freeBytes: number; backupCount: number; backupBytes: number };
+type UsbPlan = { mode: "update" | "initialize" | "reinitialize"; releaseVersion: string; localIso: boolean;
+  diskName: string; diskNumber: number; sizeBytes: number; labelChanged: boolean; data: DataSummary | null;
+  dataError: string | null; confirmationText: string | null };
+
+function gigabytes(bytes: number) { return `${(bytes / 1_000_000_000).toFixed(1)} GB`; }
 type RuntimeInput = {
   backupDirectory: string; startupMode: string; uiMode: string; failureAction: string;
   logPolicy: string; logSyncIntervalMs: string; initialProfile: string;
@@ -65,7 +72,16 @@ function App() {
   const [releaseSupport, setReleaseSupport] = useState<ReleaseSupport | null>(null);
   const [releaseSupportError, setReleaseSupportError] = useState("");
   const [releaseSupportLoading, setReleaseSupportLoading] = useState(false);
+  const [useLocalIso, setUseLocalIso] = useState(false);
+  const [localIso, setLocalIso] = useState<LocalIso | null>(null);
+  const [localIsoError, setLocalIsoError] = useState("");
+  const [localIsoChecking, setLocalIsoChecking] = useState(false);
+  const [usbPlan, setUsbPlan] = useState<UsbPlan | null>(null);
+  const [confirmInput, setConfirmInput] = useState("");
   const t = strings[locale];
+  // A local ISO decides the available settings while it is in use.
+  const activeSupport = useLocalIso ? localIso?.support ?? null : releaseSupport;
+  const localIsoChoice = useLocalIso && localIso ? { path: localIso.path, sha256: localIso.sha256 } : null;
   const selectedUsb = usbDisks.find(disk => usbKey(disk) === usbDiskId);
   const writeStage = (usbProgress?.percent ?? 0) >= 73 ? 2 : (usbProgress?.percent ?? 0) >= 25 ? 1 : 0;
   const sourceIds: string[] = [];
@@ -78,8 +94,22 @@ function App() {
   function setIoOption<K extends keyof RuntimeInput["ioPolicy"]>(key: K, value: RuntimeInput["ioPolicy"][K]) {
     setOptions(current => ({ ...current, ioPolicy: { ...current.ioPolicy, [key]: value } }));
   }
-  const supports = (capability: string) => !!releaseSupport?.configVersions.includes(2)
-    && releaseSupport.capabilities.includes(capability);
+  const supports = (capability: string) => !!activeSupport?.configVersions.includes(2)
+    && activeSupport.capabilities.includes(capability);
+
+  async function chooseLocalIso() {
+    setLocalIsoChecking(true);
+    setLocalIsoError("");
+    try {
+      const chosen = await invoke<LocalIso | null>("choose_local_iso");
+      if (chosen) setLocalIso(chosen);
+    } catch (failure) {
+      setLocalIso(null);
+      setLocalIsoError(String(failure));
+    } finally {
+      setLocalIsoChecking(false);
+    }
+  }
 
   useEffect(() => {
     if (step === 2 && !releaseSupport && !releaseSupportError && !releaseSupportLoading) void refreshReleaseSupport();
@@ -186,45 +216,84 @@ function App() {
         },
       },
     };
+    if (useLocalIso && !localIso) {
+      setError(t.localIsoRequired);
+      return;
+    }
     setPending(true);
     let unlisten: (() => void) | undefined;
     try {
       if (output === "usb") {
         const disk = selectedUsb;
         if (!disk || !disk.eligible) throw new Error(t.usbSelectDisk);
+        if (!disk.prepared && disk.crispawnData && !reinitializeUsb) throw new Error(t.usbCrispawnDataNeedsChoice);
         setUsbProgress({ phase: "checkingRelease", percent: 0 });
         unlisten = await listen<UsbProgress>("usb-write-progress", event => {
           setUsbProgress(event.payload);
           setStep(3);
         });
-        const written = await invoke<UsbWritten | null>("save_usb", { disk, reinitializeUsb, settings, pcMode,
-          selectedDiskNumbers, uiLanguage: locale });
-        if (written) {
-          setUsbProgress({ phase: "complete", percent: 100 });
-          setSourceIsoVersion(written.releaseVersion);
-          setRemovedEspSettings(written.removedEspSettings);
-          setMessage(t.usbSaved);
-          setStep(4);
-        } else {
-          setUsbProgress(null);
-          setStep(2);
-        }
+        // Stage the ISO and read the data area; nothing is written before confirmation.
+        const plan = await invoke<UsbPlan>("prepare_usb", { disk, reinitializeUsb, settings, pcMode,
+          selectedDiskNumbers, localIso: localIsoChoice });
+        setUsbProgress(null);
+        setConfirmInput("");
+        setUsbPlan(plan);
+        setStep(2);
       } else if (output === "iso") {
         setStep(3);
         setUsbProgress({ phase: "checkingRelease", percent: 0 });
         unlisten = await listen<UsbProgress>("usb-write-progress", event => setUsbProgress(event.payload));
         if (await invoke<boolean>("save_iso", {
-          settings,
+          settings, localIso: localIsoChoice,
         })) {
           setMessage(t.isoSaved);
           setStep(4);
         } else setStep(2);
       }
     } catch (failure) {
-      setError(String(failure));
+      setStep(2);
+      setUsbProgress(null);
+      setError(usbError(failure));
     } finally {
       unlisten?.();
       setPending(false);
+    }
+  }
+
+  function usbError(failure: unknown) {
+    const text = String(failure);
+    return text.includes("USB_CRISPAWN_DATA_PRESENT") ? t.usbCrispawnDataNeedsChoice : text;
+  }
+
+  // Closing the confirmation, either way, clears the reinitialization choice.
+  async function closeUsbPlan(confirmed: boolean) {
+    const plan = usbPlan;
+    setUsbPlan(null);
+    setReinitializeUsb(false);
+    if (!confirmed || !plan) {
+      await invoke("cancel_usb").catch(() => undefined);
+      return;
+    }
+    setPending(true);
+    let unlisten: (() => void) | undefined;
+    try {
+      setUsbProgress({ phase: "awaitingConfirmation", percent: 16 });
+      setStep(3);
+      unlisten = await listen<UsbProgress>("usb-write-progress", event => setUsbProgress(event.payload));
+      const written = await invoke<UsbWritten>("write_usb", { confirmation: plan.confirmationText ? confirmInput : null });
+      setUsbProgress({ phase: "complete", percent: 100 });
+      setSourceIsoVersion(written.releaseVersion);
+      setRemovedEspSettings(written.removedEspSettings);
+      setMessage(t.usbSaved);
+      setStep(4);
+    } catch (failure) {
+      setUsbProgress(null);
+      setStep(2);
+      setError(usbError(failure));
+    } finally {
+      unlisten?.();
+      setPending(false);
+      void refreshUsb();
     }
   }
 
@@ -302,9 +371,10 @@ function App() {
               <section>
                 <Summary />
                 <div className="release-support">
-                  <span>{releaseSupport ? `${t.sourceIsoVersion}: ${releaseSupport.tag}`
+                  <span>{useLocalIso ? localIso ? `${t.localIsoVersion}: ${localIso.support.tag}` : t.localIsoNotChosen
+                    : releaseSupport ? `${t.sourceIsoVersion}: ${releaseSupport.tag}`
                     : releaseSupportLoading ? t.checkingReleaseSupport : t.releaseSupportUnavailable}</span>
-                  <button type="button" disabled={releaseSupportLoading} onClick={() => void refreshReleaseSupport()}>{t.checkReleaseSupport}</button>
+                  {!useLocalIso && <button type="button" disabled={releaseSupportLoading} onClick={() => void refreshReleaseSupport()}>{t.checkReleaseSupport}</button>}
                 </div>
                 {releaseSupportError && <p className="setting-note">{releaseSupportError}</p>}
                 <h2>{t.start}</h2>
@@ -355,8 +425,20 @@ function App() {
                 </section>
                 <details className="advanced-settings">
                   <summary>{t.advancedSettings}</summary>
-                  <fieldset className="advanced-settings-body" disabled={!releaseSupport?.configVersions.includes(2)}>
-                    {!releaseSupport?.configVersions.includes(2) && <p className="setting-note">{t.advancedUnavailable}</p>}
+                  <div className="local-iso">
+                    <label className="local-iso-toggle">
+                      <input type="checkbox" checked={useLocalIso} onChange={event => setUseLocalIso(event.target.checked)} />
+                      <span><strong>{t.localIso}</strong><small>{t.localIsoHelp}</small></span>
+                    </label>
+                    {useLocalIso && <div className="local-iso-file">
+                      <button type="button" disabled={localIsoChecking} onClick={() => void chooseLocalIso()}>
+                        {localIsoChecking ? t.checkingLocalIso : t.chooseLocalIso}</button>
+                      {localIso && <span><strong>{localIso.support.tag}</strong><small>{localIso.path}</small></span>}
+                    </div>}
+                    {useLocalIso && localIsoError && <p className="setting-note">{localIsoError}</p>}
+                  </div>
+                  <fieldset className="advanced-settings-body" disabled={!activeSupport?.configVersions.includes(2)}>
+                    {!activeSupport?.configVersions.includes(2) && <p className="setting-note">{t.advancedUnavailable}</p>}
                     <label>{t.backupDirectory}<input type="text" maxLength={512} required value={options.backupDirectory}
                       onChange={event => setOption("backupDirectory", event.target.value)} /></label>
                     <div className="pair">
@@ -428,13 +510,17 @@ function App() {
                       <ChoiceIcon kind="usb" />
                       <span className="choice-copy"><strong>{disk.friendlyName}</strong>
                         <small>{t.diskNumber} {disk.diskNumber} · {Math.round(disk.sizeBytes / 1_000_000_000)} GB · {disk.eligible
-                          ? disk.prepared ? t.usbPrepared : t.usbNeedsInitialization : t.usbIssue[disk.issue ?? "noIdentity"]}</small></span>
+                          ? disk.prepared ? disk.labelChanged ? t.usbPreparedRenamed : t.usbPrepared
+                          : disk.crispawnData ? t.usbHasCrispawnData : t.usbNeedsInitialization
+                          : t.usbIssue[disk.issue ?? "noIdentity"]}</small></span>
                       <span className="drive-badge">{disk.driveLetter ?? t.noDriveLetter}</span>
                       <input type="radio" name="usbDisk" value={usbKey(disk)} disabled={!disk.eligible} checked={usbDiskId === usbKey(disk)}
                         onChange={() => { setUsbDiskId(usbKey(disk)); setReinitializeUsb(false); }} />
                     </label>)}
                   </div>
-                  {selectedUsb?.prepared && <label className="usb-reinitialize-option">
+                  {selectedUsb && !selectedUsb.prepared && selectedUsb.crispawnData && !reinitializeUsb &&
+                    <p className="setting-note">{t.usbCrispawnDataNeedsChoice}</p>}
+                  {(selectedUsb?.prepared || selectedUsb?.crispawnData) && <label className="usb-reinitialize-option">
                     <input type="checkbox" checked={reinitializeUsb} onChange={event => setReinitializeUsb(event.target.checked)} />
                     <span><strong>{t.usbReinitialize}</strong><small>{t.usbReinitializeWarning}</small></span>
                   </label>}
@@ -508,7 +594,48 @@ function App() {
         }}>{t.exit}</button>}
       </footer>
     </form>
+    {usbPlan && usbConfirmation(usbPlan)}
   </>;
+
+  // Called as a function, not a component, so the typed confirmation keeps its focus.
+  function usbConfirmation(plan: UsbPlan) {
+    const erasing = plan.mode !== "update";
+    const title = plan.mode === "update" ? t.confirmUpdateTitle
+      : plan.mode === "reinitialize" ? t.confirmReinitializeTitle : t.confirmInitializeTitle;
+    const body = plan.mode === "update" ? t.confirmUpdateBody
+      : plan.mode === "reinitialize" ? t.confirmReinitializeBody : t.confirmInitializeBody;
+    const ready = !plan.confirmationText || confirmInput.trim() === plan.confirmationText;
+    return <div className="confirm-backdrop">
+      <div className={`confirm-dialog${erasing ? " erasing" : ""}`} role="dialog" aria-modal="true" aria-labelledby="usb-confirm-title">
+        <h2 id="usb-confirm-title">{title}</h2>
+        <p>{body}</p>
+        <dl className="confirm-facts">
+          <dt>{t.confirmDisk}</dt>
+          <dd>{plan.diskName} · {t.diskNumber} {plan.diskNumber} · {Math.round(plan.sizeBytes / 1_000_000_000)} GB</dd>
+          <dt>{t.confirmIso}</dt>
+          <dd>{plan.releaseVersion}{plan.localIso ? ` (${t.localIsoLabel})` : ""}</dd>
+          {plan.data && <>
+            <dt>{erasing ? t.confirmBackupsErased : t.confirmBackupsKept}</dt>
+            <dd>{t.backupCount(plan.data.backupCount)} · {gigabytes(plan.data.backupBytes)}</dd>
+            {erasing ? <><dt>{t.confirmUsed}</dt>
+              <dd>{gigabytes(plan.data.volumeBytes - plan.data.freeBytes)} / {gigabytes(plan.data.volumeBytes)}</dd></>
+              : <><dt>{t.confirmFree}</dt>
+              <dd>{gigabytes(plan.data.freeBytes)} / {gigabytes(plan.data.volumeBytes)}</dd></>}
+          </>}
+        </dl>
+        {plan.dataError && <p className="setting-note">{t.confirmDataUnreadable} {plan.dataError}</p>}
+        {plan.mode === "update" && plan.labelChanged && <p className="setting-note">{t.confirmLabelChanged}</p>}
+        {plan.confirmationText && <label className="confirm-type">{t.confirmTypeSize(plan.confirmationText)}
+          <input type="text" inputMode="numeric" autoFocus value={confirmInput}
+            onChange={event => setConfirmInput(event.target.value)} /></label>}
+        <div className="confirm-actions">
+          <button type="button" onClick={() => void closeUsbPlan(false)}>{t.cancel}</button>
+          <button type="button" className={erasing ? "danger" : "primary"} disabled={!ready}
+            onClick={() => void closeUsbPlan(true)}>{erasing ? t.confirmEraseButton : t.confirmUpdateButton}</button>
+        </div>
+      </div>
+    </div>;
+  }
 
   function Summary() {
     return <>

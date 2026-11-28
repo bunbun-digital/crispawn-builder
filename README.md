@@ -29,6 +29,12 @@ The Builder stores downloaded ISOs on the PC. It reuses the current release and 
 
 On an already prepared CRISPAWN USB disk, the Builder retains the NTFS data partition. On an unprepared disk, it creates a GPT layout with a 256 MiB EFI System Partition and an NTFS data partition using the remaining space. On a fixed USB disk (HDD or SSD), Windows also adds a small Microsoft Reserved partition before them; the Builder accepts it and finds the EFI and data partitions by type. It rechecks the selected USB's identity and layout before changing it.
 
+**Updating only the boot ISO.** On a prepared disk, writing replaces only the boot ISO and boot files on the EFI System Partition; saved backups stay on the NTFS data partition. The confirmation screen shows the NTFS free space and the number of backups kept. A disk whose NTFS label was renamed is still recognized as prepared by its `crispawn\` or `perfect-backup\` folder, and the label is set back to `CRISPAWN`. The writer records the NTFS partition start and size, the volume serial, and the listing of `crispawn\backups` before and after writing, stops if any of them changed, and stores them in `result.json` as `ntfs_preservation`. A disk whose data partition cannot be read is marked as undetermined and cannot be selected.
+
+**Erasing a disk that holds backups.** A disk with a CRISPAWN data partition is erased only when **Reinitialize this USB** is chosen; the writer refuses otherwise. Every erasing write shows what is erased (for CRISPAWN data, the number and total size of backups and the NTFS usage) and requires typing the disk size in GB. The reinitialize choice is cleared when the confirmation closes.
+
+**Local ISO.** Under **Advanced settings**, **Use a local ISO file** writes an ISO from this PC instead of the GitHub release. It is checked like `efi-extract`: the kernel, shim, GRUB, and MokManager must match the pins in `data/debian-base-boot.json`, and the ISO must carry the CRISPAWN USB data layout. The version shown is `release_id` from the ISO's `release-capabilities.json`.
+
 **Skip readback verification** applies to LiveOS backup copying. It does not skip the Builder's checks when creating a bootable USB. The option is unavailable when the published ISO does not declare support for it.
 
 ## Create an ISO with settings

@@ -29,6 +29,12 @@ CRISPAWN BuilderはWindowsでCRISPAWN LiveOSの起動用USBを作るアプリで
 
 準備済みのCRISPAWN USBでは既存NTFS保存領域を保持します。未準備のUSBはGPT、256 MiBのEFIシステム領域、残りのNTFS保存領域として初期化します。Builderは書き込み直前にUSBの識別情報と構成を再照合します。
 
+**起動用ISOだけの更新。** 準備済みのディスクに書き込むと、置き換わるのはEFIシステム領域の起動用ISOと起動ファイルだけで、NTFS保存領域のバックアップは残ります。確認画面には、NTFSの空き容量と残るバックアップの件数を表示します。NTFSのラベルが変更されていても、`crispawn\`か`perfect-backup\`フォルダーがあれば準備済みと判定し、ラベルは`CRISPAWN`に戻します。書き込みの前後でNTFSパーティションの開始位置と大きさ、ボリュームのシリアル、`crispawn\backups`の一覧を比べ、変わっていれば止めます。結果は`result.json`の`ntfs_preservation`に記録します。保存領域を読み取れないディスクは「状態を判定できません」と表示し、選べません。
+
+**バックアップのあるディスクの消去。** CRISPAWNの保存領域があるディスクは、「このUSBを初期化して作り直す」を選んだときだけ消去します。選んでいなければ、書き込み処理が拒否します。消去を伴う書き込みでは、消えるもの（CRISPAWNのデータならバックアップの件数と合計サイズ、NTFSの使用量）を表示し、ディスクの大きさ（GB）の数字を入力しないと実行できません。再初期化の選択は、確認画面を閉じると外れます。
+
+**ローカルのISO。** 「詳細設定」の「ローカルのISOファイルを使う」を選ぶと、GitHubの公開リリースの代わりにこのPCのISOを書き込めます。検証は`efi-extract`と同じです。カーネル、shim、GRUB、MokManagerが`data/debian-base-boot.json`の期待値と一致し、CRISPAWNのUSBデータ構成を持つISOだけを受け付けます。表示する版は、ISOの`release-capabilities.json`にある`release_id`です。
+
 「読み戻し確認を省略する」はLiveOSの**バックアップ時**の設定です。Builderが起動用USBを作る際の照合は省略しません。設定に対応しない公開ISOでは選択できません。
 
 ## 設定入りISOを作る

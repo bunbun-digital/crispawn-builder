@@ -32,7 +32,7 @@ $request = [ordered]@{
     iso = $iso; efi_dir = $efi; iso_sha256 = $hash; efi_sha256 = $efiHashes
     disk_number = 4; disk_unique_id = 'USB-ID'; disk_bytes = [UInt64]64000000000
     report_dir = $report
-    disk_path = 'USB-PATH'; serial_number = 'USB-SERIAL'; layout_stamp = 'RAW|'; initialize = $true
+    disk_path = 'USB-PATH'; serial_number = 'USB-SERIAL'; layout_stamp = 'RAW|'; initialize = $true; erase_crispawn_data = $false
 }
 $requestPath = Join-Path $root 'request.json'
 $request | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $requestPath -Encoding UTF8
@@ -57,11 +57,21 @@ function Get-Partition {
     }
     return $script:mockParts
 }
-function Get-Volume { [CmdletBinding()] param($Partition) return [pscustomobject]@{
-    FileSystem = 'NTFS'; FileSystemLabel = 'CRISPAWN'; Path = '\\?\Volume{test-usb}\'
-} }
+# Volume roots are plain fixture folders, so the writer reads them like real volumes.
+$dataRoot = Join-Path $root 'volume-data'
+$espRoot = Join-Path $root 'volume-esp'
+$null = New-Item -ItemType Directory -Path $dataRoot, $espRoot
+$script:mockDataVolume = [pscustomobject]@{ FileSystem = 'NTFS'; FileSystemLabel = 'CRISPAWN'; Path = $dataRoot + '\' }
+$script:mockEspVolume = [pscustomobject]@{ FileSystem = 'FAT32'; FileSystemLabel = 'CRISPAWN'; Path = $espRoot + '\' }
+function Get-Volume { [CmdletBinding()] param($Partition, $InputObject)
+    switch ([string]$Partition.GptType) {
+        '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' { return $script:mockEspVolume }
+        '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' { return $script:mockDataVolume }
+        default { return $null }
+    }
+}
 function Get-CimInstance { [CmdletBinding()] param([string]$ClassName) return [pscustomobject]@{
-    DeviceID = '\\?\Volume{test-usb}\'; DirtyBitSet = $script:mockDirty
+    DeviceID = $script:mockDataVolume.Path; DirtyBitSet = $script:mockDirty
 } }
 function Clear-Disk {
     [CmdletBinding(SupportsShouldProcess=$true)] param([int]$Number,[switch]$RemoveData,[switch]$RemoveOEM)
@@ -174,8 +184,17 @@ try {
 $script:mockDirty = $false
 $request.initialize = $true
 $request | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $requestPath -Encoding UTF8
+try {
+    $null = . $helper -RequestPath $requestPath -Preflight
+    throw 'Reinitializing a CRISPAWN disk without the erase flag was accepted.'
+} catch {
+    if ($_.Exception.Message -notlike 'USB_CRISPAWN_DATA_PRESENT:*') { throw }
+}
+$request.erase_crispawn_data = $true
+$request | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $requestPath -Encoding UTF8
 $result = . $helper -RequestPath $requestPath -Preflight
 if ($result -ne 'USB_PREFLIGHT_OK') { throw 'Prepared USB reinitialization preflight failed.' }
+$request.erase_crispawn_data = $false
 $request.initialize = $false
 $request | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $requestPath -Encoding UTF8
 $script:mockDisk.SerialNumber = 'CHANGED'
@@ -277,6 +296,165 @@ foreach ($bad in @(
     } catch {
         if ($_.Exception.Message -ne 'USB is not the prepared CRISPAWN layout.') { throw }
     }
+}
+# Erase guard: a disk holding CRISPAWN data is never cleared without the explicit erase flag.
+$script:mockFixed = $false
+$extraPart = [pscustomobject]@{
+    PartitionNumber = 3; Offset = [UInt64]63269484032; Size = [UInt64]700000000
+    GptType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; MbrType = '' }
+$script:mockParts = @($esp, $data, $extraPart)
+function Set-MockLayoutRequest {
+    $request.layout_stamp = 'GPT|' + (($script:mockParts | ForEach-Object {
+        [string]$_.PartitionNumber + ':' + [string]$_.Offset + ':' + [string]$_.Size + ':' + [string]$_.GptType + ':' + [string]$_.MbrType
+    }) -join '|')
+    $request | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $requestPath -Encoding UTF8
+}
+function Assert-EraseRefused([string]$case) {
+    Set-MockLayoutRequest
+    try {
+        $null = . $helper -RequestPath $requestPath -Preflight
+        throw "Erase guard accepted: $case"
+    } catch {
+        if ($_.Exception.Message -notlike 'USB_CRISPAWN_DATA_PRESENT:*') { throw }
+    }
+}
+$request.initialize = $true
+$request.erase_crispawn_data = $false
+$null = New-Item -ItemType Directory -Path (Join-Path $dataRoot 'crispawn\backups') -Force
+Assert-EraseRefused 'extra partition, CRISPAWN label'
+$script:mockDataVolume.FileSystemLabel = 'Backup3TB'
+Assert-EraseRefused 'renamed label with crispawn directory'
+Remove-Item -LiteralPath (Join-Path $dataRoot 'crispawn') -Recurse -Force
+$null = New-Item -ItemType Directory -Path (Join-Path $dataRoot 'perfect-backup')
+Assert-EraseRefused 'renamed label with legacy directory'
+Remove-Item -LiteralPath (Join-Path $dataRoot 'perfect-backup') -Recurse -Force
+$script:mockDataVolume.Path = (Join-Path $root 'unreadable-volume') + '\'
+Assert-EraseRefused 'unreadable NTFS volume'
+$script:mockDataVolume.Path = $dataRoot + '\'
+$savedVolume = $script:mockDataVolume
+$script:mockDataVolume = $null
+Assert-EraseRefused 'data partition without volume information'
+$script:mockDataVolume = $savedVolume
+[IO.File]::WriteAllText((Join-Path $dataRoot 'photos.txt'), 'not CRISPAWN')
+Set-MockLayoutRequest
+$result = . $helper -RequestPath $requestPath -Preflight
+if ($result -ne 'USB_PREFLIGHT_OK') { throw 'A non-CRISPAWN NTFS disk could not be initialized.' }
+$script:calls.Clear()
+Initialize-SelectedUsb
+if (!$script:calls.Contains('clear')) { throw 'Non-CRISPAWN NTFS disk was not cleared.' }
+Remove-Item -LiteralPath (Join-Path $dataRoot 'photos.txt')
+$script:mockDataVolume.FileSystemLabel = 'CRISPAWN'
+$script:mockParts = @($esp, $data, $extraPart)
+$request.erase_crispawn_data = $true
+Set-MockLayoutRequest
+$result = . $helper -RequestPath $requestPath -Preflight
+if ($result -ne 'USB_PREFLIGHT_OK') { throw 'Explicit reinitialization was refused.' }
+$request.erase_crispawn_data = $false
+
+# Full boot ISO update of a prepared disk. Junctions to fixture folders stand in for mounted volumes.
+$script:mockParts = @($esp, $data)
+$script:mockSerial = [UInt64]0x1122334455667788
+$script:mockFatSerial = [UInt32]2712847316
+function Add-PartitionAccessPath { [CmdletBinding()] param([int]$DiskNumber,[int]$PartitionNumber,[string]$AccessPath)
+    $script:calls.Add('mount:' + $PartitionNumber)
+    $target = if ($PartitionNumber -eq $script:targetData.PartitionNumber) { $dataRoot } else { $espRoot }
+    [IO.Directory]::Delete($AccessPath)
+    $null = New-Item -ItemType Junction -Path $AccessPath -Target $target
+}
+function Remove-PartitionAccessPath { [CmdletBinding()] param([int]$DiskNumber,[int]$PartitionNumber,[string]$AccessPath)
+    $script:calls.Add('unmount:' + $PartitionNumber)
+    [IO.Directory]::Delete($AccessPath)
+}
+function Set-Volume { [CmdletBinding()] param($InputObject,[string]$NewFileSystemLabel)
+    $script:calls.Add('label:' + $NewFileSystemLabel)
+    $script:mockDataVolume.FileSystemLabel = $NewFileSystemLabel
+}
+$mockReadSector = {
+    param([UInt64]$offset)
+    $null = Assert-Target
+    $bytes = New-Object byte[] 512
+    if ($offset -eq $script:targetEsp.Offset) {
+        [Text.Encoding]::ASCII.GetBytes('FAT32   ').CopyTo($bytes, 82)
+        [BitConverter]::GetBytes($script:mockFatSerial).CopyTo($bytes, 67)
+    } elseif ($offset -eq $script:targetData.Offset) {
+        [Text.Encoding]::ASCII.GetBytes('NTFS    ').CopyTo($bytes, 3)
+        [BitConverter]::GetBytes($script:mockSerial).CopyTo($bytes, 72)
+    } else { throw 'Unexpected sector read.' }
+    return ,$bytes
+}
+$backupFiles = @('crispawn\backups\2026-11-01-pc1\part-000.img', 'crispawn\backups\2026-11-01-pc1\manifest.json',
+    'crispawn\backups\2026-11-20-pc2\part-000.img')
+foreach ($relative in $backupFiles) {
+    $path = Join-Path $dataRoot $relative
+    $null = New-Item -ItemType Directory -Path (Split-Path $path) -Force
+    [IO.File]::WriteAllBytes($path, [Text.Encoding]::ASCII.GetBytes('backup ' + $relative))
+}
+function Get-BackupFixtureState {
+    return @($backupFiles | ForEach-Object {
+        $item = Get-Item -LiteralPath (Join-Path $dataRoot $_)
+        $_ + '|' + $item.Length + '|' + $item.LastWriteTimeUtc.Ticks + '|' + (FileHash $item.FullName)
+    }) -join "`n"
+}
+# Dot-source the writer for a new report directory, then replace its raw sector read.
+$writeRun = 0
+function New-MockWrite {
+    $script:writeRun++
+    $runReport = Join-Path $root ('write-' + $script:writeRun)
+    $null = New-Item -ItemType Directory -Path $runReport
+    $request.report_dir = $runReport
+    Set-MockLayoutRequest
+    return $runReport
+}
+$request.initialize = $false
+$request.iso = $updatedIso
+$request.iso_sha256 = (Get-FileHash -LiteralPath $updatedIso -Algorithm SHA256).Hash.ToLowerInvariant()
+$script:mockDataVolume.FileSystemLabel = 'Backup3TB'
+$before = Get-BackupFixtureState
+[IO.File]::WriteAllText((Join-Path $espRoot 'crispawn-config.json'), '{}')
+$runReport = New-MockWrite
+$result = . $helper -RequestPath $requestPath -Preflight
+if ($result -ne 'USB_PREFLIGHT_OK') { throw 'Renamed prepared USB preflight failed.' }
+Set-Item -Path function:Read-Sector -Value $mockReadSector
+$script:calls.Clear()
+Invoke-UsbWrite
+$written = Get-Content -LiteralPath (Join-Path $runReport 'result.json') -Raw | ConvertFrom-Json
+$destructive = @($script:calls | Where-Object { $_ -in @('clear','initialize','convert','partition','format') })
+if ($destructive.Count -ne 0) { throw ('Boot ISO update changed the partition table: ' + ($destructive -join ',')) }
+if ((Get-BackupFixtureState) -cne $before) { throw 'Boot ISO update changed backup files.' }
+if ((FileHash (Join-Path $espRoot 'crispawn.iso')) -cne $request.iso_sha256) { throw 'Boot ISO update did not write the ISO.' }
+$preservation = $written.ntfs_preservation
+if (!$written.ntfs_preserved -or !$preservation.verified -or
+    $preservation.partition_offset -ne $data.Offset -or $preservation.partition_bytes -ne $data.Size -or
+    $preservation.volume_serial -cne '1122334455667788' -or $preservation.backup_count -ne 2 -or
+    (@($preservation.backups) -join ',') -cne '2026-11-01-pc1,2026-11-20-pc2' -or
+    $preservation.entry_count -ne 5 -or $preservation.previous_volume_label -cne 'Backup3TB' -or
+    (@($written.removed_esp_settings) -join ',') -cne 'crispawn-config.json') {
+    throw 'result.json does not record the preserved NTFS state.'
+}
+if ($script:mockDataVolume.FileSystemLabel -cne 'CRISPAWN' -or !$script:calls.Contains('label:CRISPAWN')) {
+    throw 'The renamed data volume label was not restored.'
+}
+# A backup file that changes during the update stops the write before result.json.
+$request.iso = $iso
+$request.iso_sha256 = $hash
+$runReport = New-MockWrite
+$null = . $helper -RequestPath $requestPath -Preflight
+Set-Item -Path function:Read-Sector -Value $mockReadSector
+$originalInstall = ${function:Install-BootIso}
+Set-Item -Path function:Install-BootIso -Value {
+    param([string]$mount)
+    [IO.File]::WriteAllBytes((Join-Path $dataRoot 'crispawn\backups\2026-11-20-pc2\part-000.img'), [byte[]](0))
+    return & $originalInstall $mount
+}
+try {
+    Invoke-UsbWrite
+    throw 'A changed backup listing was accepted.'
+} catch {
+    if ($_.Exception.Message -notlike 'USB_NTFS_CHANGED:*') { throw }
+}
+if (Test-Path -LiteralPath (Join-Path $runReport 'result.json')) { throw 'A failed update wrote result.json.' }
+if (@(Get-ChildItem -LiteralPath $runReport -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -ne 0) {
+    throw 'A failed update left a volume mounted.'
 }
 # Keep the fixtures only when a check fails, for inspection.
 Remove-Item -LiteralPath $preflightFixtureRoot -Recurse -Force
