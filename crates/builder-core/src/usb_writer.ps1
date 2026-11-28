@@ -293,12 +293,18 @@ function Get-BackupListing([string]$dataMount) {
         while ($pending.Count -gt 0) {
             foreach ($item in ([IO.DirectoryInfo]::new($pending.Pop())).GetFileSystemInfos()) {
                 $relative = $item.FullName.Substring($backups.Length)
+                # Enumeration reads the parent's directory index, which NTFS updates lazily:
+                # a directory's time there can change later although nothing was written.
+                # Record directories by name only, and read each file's own size and time.
                 if ($item -is [IO.DirectoryInfo]) {
-                    $entries.Add('d|' + $relative + '|' + $item.LastWriteTimeUtc.Ticks)
+                    $entries.Add('d|' + $relative)
                     if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item.FullName) }
                 } else {
-                    $entries.Add('f|' + $relative + '|' + $item.Length + '|' + $item.LastWriteTimeUtc.Ticks)
-                    $bytes += [UInt64]$item.Length
+                    $file = [IO.FileInfo]::new($item.FullName)
+                    $file.Refresh()
+                    $seconds = [Math]::Floor($file.LastWriteTimeUtc.Ticks / 10000000)
+                    $entries.Add('f|' + $relative + '|' + $file.Length + '|' + $seconds)
+                    $bytes += [UInt64]$file.Length
                 }
             }
         }
