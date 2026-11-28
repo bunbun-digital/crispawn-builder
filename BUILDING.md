@@ -52,10 +52,12 @@ Tests cover settings validation, ISO and initramfs handling, USB layout checks, 
 ## Release package
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1 [-Destination DIR] [-SignScript SIGN.ps1]
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1 [-Destination DIR] [-SignScript SIGN.ps1] [-SkipLatest]
 ```
 
 The script builds the UI and release executables, runs the core tests, and creates `crispawn-builder-oss-<UTC>-<commit>\` with `manifest.json` (SHA-256 of every file) and `LATEST.json` under `build\package` or `-Destination`. The desktop executable embeds the UI, so no `ui\` folder is shipped. `tests\` contains the preflight test and `usb_writer.ps1`, and the script runs that test inside the package. `-SignScript` is called as `SIGN.ps1 -Path EXE` for each executable before hashing; unsigned executables produce a warning, and an invalid signature stops packaging. The working tree must be clean unless `-AllowDirty` is passed.
+
+`-Destination` may be a UNC path such as `\\server\share\dir`. The package is built and verified under `build\package-staging` first. It is then copied to `<name>.partial` in the destination, verified there against `manifest.json`, and renamed. A failed run therefore leaves no incomplete package under its final name. `LATEST.json` records the commit, branch, package name, and whether both executables are signed. It is replaced only after the package is in place; `-SkipLatest` leaves it unchanged, for a trial run against a shared folder.
 
 ## Repository layout
 

@@ -12,7 +12,13 @@ cmdlet; this script never accesses or changes a physical disk.
 
 .PARAMETER Destination
 Directory that receives crispawn-builder-oss-<UTC>-<commit>\ and LATEST.json.
-Defaults to build\package in the repository.
+Defaults to build\package in the repository. A UNC path such as \\server\share\dir works.
+The package is built and verified under build\package-staging first, then copied to
+<name>.partial in the destination, verified again, and renamed. A failed run leaves
+no incomplete package under its final name, and LATEST.json changes only at the end.
+
+.PARAMETER SkipLatest
+Do not write LATEST.json, for a trial run against a shared folder.
 
 .PARAMETER SignScript
 Optional PowerShell script called once per executable as `& SignScript -Path EXE`.
@@ -28,14 +34,25 @@ param(
     [string]$Destination,
     [string]$SignScript,
     [switch]$AllowDirty,
-    [switch]$SkipNpmCi
+    [switch]$SkipNpmCi,
+    [switch]$SkipLatest
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+# ProviderPath is the plain file system path. Resolve-Path's .Path keeps the
+# "Microsoft.PowerShell.Core\FileSystem::" prefix for UNC paths, which
+# powershell.exe -File and other programs reject.
+function Get-FullPath([string]$path) { return (Resolve-Path -LiteralPath $path).ProviderPath }
+$repo = Get-FullPath (Join-Path $PSScriptRoot '..')
 $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
 if (!(Test-Path -LiteralPath $cargo)) { $cargo = 'cargo' }
 if (!$Destination) { $Destination = Join-Path $repo 'build\package' }
+# Relative paths are taken from the caller's directory, before Push-Location changes it.
+if (![IO.Path]::IsPathRooted($Destination)) { $Destination = Join-Path $PWD.ProviderPath $Destination }
+if ($SignScript) {
+    if (!(Test-Path -LiteralPath $SignScript -PathType Leaf)) { throw "Sign script not found: $SignScript" }
+    $SignScript = Get-FullPath $SignScript
+}
 
 function Invoke-Step([string]$name, [scriptblock]$command) {
     Write-Host "==> $name"
@@ -47,9 +64,10 @@ Push-Location $repo
 try {
     $commit = (git rev-parse HEAD).Trim()
     $short = $commit.Substring(0, 7)
+    $branch = (git rev-parse --abbrev-ref HEAD).Trim()
+    if ($branch -eq 'HEAD') { $branch = $null }
     $dirty = [bool](git status --porcelain)
     if ($dirty -and !$AllowDirty) { throw 'The working tree has uncommitted changes. Commit them or pass -AllowDirty.' }
-    if ($SignScript -and !(Test-Path -LiteralPath $SignScript -PathType Leaf)) { throw "Sign script not found: $SignScript" }
 
     # Cargo reads rust-toolchain.toml; do not pass +stable or another toolchain here.
     if (!$SkipNpmCi) { Invoke-Step 'npm ci' { npm ci } }
@@ -62,8 +80,17 @@ try {
     $created = [DateTime]::UtcNow
     $name = 'crispawn-builder-oss-' + $created.ToString("yyyyMMdd'T'HHmmss'Z'") + "-$short"
     $null = New-Item -ItemType Directory -Path $Destination -Force
-    $package = Join-Path (Resolve-Path -LiteralPath $Destination).Path $name
-    if (Test-Path -LiteralPath $package) { throw "Package directory already exists: $package" }
+    $destinationRoot = Get-FullPath $Destination
+    $final = Join-Path $destinationRoot $name
+    $partial = "$final.partial"
+    foreach ($path in @($final, $partial)) {
+        if (Test-Path -LiteralPath $path) { throw "Package directory already exists: $path" }
+    }
+    # Build and verify on this PC; the destination only receives a finished package.
+    $stagingRoot = Join-Path $repo 'build\package-staging'
+    $null = New-Item -ItemType Directory -Path $stagingRoot -Force
+    $package = Join-Path $stagingRoot $name
+    if (Test-Path -LiteralPath $package) { throw "Staging directory already exists: $package" }
     $null = New-Item -ItemType Directory -Path $package
 
     # The desktop executable embeds the UI (custom-protocol), so build\ui is not shipped.
@@ -126,14 +153,34 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $package 'manifest.json'), ($manifest | ConvertTo-Json -Depth 6), $utf8)
 
-    # Re-read every file against the manifest before pointing LATEST.json at the package.
-    foreach ($file in $files) {
-        $actual = (Get-FileHash -LiteralPath (Join-Path $package $file.path) -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actual -ne $file.sha256) { throw "Package file changed after hashing: $($file.path)" }
+    function Assert-PackageFiles([string]$root) {
+        $expected = @($files | ForEach-Object { $_.path }) + @('manifest.json') | Sort-Object
+        $present = @(Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {
+            $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+        } | Sort-Object)
+        if (($present -join "`n") -cne ($expected -join "`n")) { throw "Package file list differs from the manifest: $root" }
+        foreach ($file in $files) {
+            $actual = (Get-FileHash -LiteralPath (Join-Path $root $file.path) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $file.sha256) { throw "Package file differs from the manifest: $root\$($file.path)" }
+        }
     }
+    # Re-read every file against the manifest, here and again at the destination.
+    Assert-PackageFiles $package
+    Write-Host "==> copy to $final"
+    try {
+        Copy-Item -LiteralPath $package -Destination $partial -Recurse
+        Assert-PackageFiles $partial
+        Rename-Item -LiteralPath $partial -NewName $name
+    } catch {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
+        throw
+    }
+    Assert-PackageFiles $final
+    Remove-Item -LiteralPath $package -Recurse -Force
     $latest = [ordered]@{
         repository = 'bunbun-digital/crispawn-builder'
         commit = $commit
+        branch = $branch
         package = $name
         gui = 'crispawn-builder-desktop.exe'
         cli = 'crispawn-builder.exe'
@@ -141,8 +188,16 @@ try {
         verified_utc = [DateTime]::UtcNow.ToString('o')
         verified_files = $files.Count
     }
-    [IO.File]::WriteAllText((Join-Path (Split-Path $package) 'LATEST.json'), ($latest | ConvertTo-Json), $utf8)
-    Write-Host "Package created: $package ($($files.Count) files)"
+    if ($SkipLatest) {
+        Write-Host 'LATEST.json not written (-SkipLatest).'
+    } else {
+        # Write beside it first, so readers never see a partly written LATEST.json.
+        $latestPath = Join-Path $destinationRoot 'LATEST.json'
+        $pendingLatest = "$latestPath.pending"
+        [IO.File]::WriteAllText($pendingLatest, ($latest | ConvertTo-Json), $utf8)
+        Move-Item -LiteralPath $pendingLatest -Destination $latestPath -Force
+    }
+    Write-Host "Package created: $final ($($files.Count) files)"
 } finally {
     Pop-Location
 }
