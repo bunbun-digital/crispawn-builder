@@ -14,6 +14,43 @@ use crate::image::Writer;
 
 const HELPER: &str = include_str!("usb_writer.ps1");
 const MIN_USB_BYTES: u64 = 512 * 1024 * 1024;
+/// CRISPAWN's grub.cfg with boot fallbacks (contract grub-fallback v1): find the ESP by FAT
+/// serial, then by the media marker, then by GRUB's own root, and show a failure menu.
+/// Byte-exact copy of the published grub.cfg.template; the writer fills in both UUIDs.
+const GRUB_FALLBACK_TEMPLATE: &str = include_str!("../assets/grub-fallback-v1.cfg.template");
+/// The release capability that declares the fallback layout.
+/// TODO: placeholder until CRISPAWN publishes the capability name.
+pub const GRUB_FALLBACK_CAPABILITY: &str = "boot.grub_fallback_v1";
+
+/// The grub.cfg template to send to the writer: the fallback layout when the ISO declares
+/// it, otherwise none, and the writer keeps the legacy grub.cfg.
+fn grub_template(capabilities: &[String]) -> Option<&'static str> {
+    capabilities
+        .iter()
+        .any(|capability| capability == GRUB_FALLBACK_CAPABILITY)
+        .then_some(GRUB_FALLBACK_TEMPLATE)
+}
+
+/// result.json must report the layout that was requested, and for the fallback layout the
+/// marker named after this disk's NTFS serial.
+fn check_grub_layout(result: &Value, fallback: bool) -> Result<(), String> {
+    let data_uuid = result["data_uuid"].as_str().unwrap_or_default();
+    let ok = if fallback {
+        result["grub_layout"] == "fallback_v1"
+            && data_uuid.len() == 16
+            && data_uuid
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
+            && result["media_marker"] == format!("crispawn-media-{data_uuid}.id").as_str()
+    } else {
+        result["grub_layout"] == "legacy" && result["media_marker"].is_null()
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("USB result does not record the expected GRUB layout".into())
+    }
+}
 
 /// Read-only PowerShell helpers shared by the USB inventory and the data summary.
 /// A volume is recognized as CRISPAWN by its label or by a crispawn\ or
@@ -642,6 +679,14 @@ fn install_media(
         // The writer refuses to clear CRISPAWN data unless reinitialization was chosen.
         request["erase_crispawn_data"] = json!(reinitialize);
     }
+    let fallback =
+        match grub_template(&crate::image::release_support(&iso, String::new())?.capabilities) {
+            Some(template) => {
+                request["grub_template"] = json!(template);
+                true
+            }
+            None => false,
+        };
     let request_path = report_dir.join("request.json");
     let helper_path = report_dir.join("usb_writer.ps1");
     fs::write(
@@ -712,6 +757,7 @@ fn install_media(
     }
     let preserving = request["initialize"] != true;
     check_ntfs_preservation(&value, preserving)?;
+    check_grub_layout(&value, fallback)?;
     let removed = removed_esp_settings(&value)?;
     if !removed.is_empty() {
         println!(
@@ -1014,6 +1060,91 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    const SAMPLE_GRUB: &[u8] =
+        include_bytes!("../../../tests/fixtures/grub-fallback/sample-grub.cfg");
+    const SAMPLE_MARKER: &[u8] = include_bytes!(
+        "../../../tests/fixtures/grub-fallback/sample-crispawn-media-0823EF177FA29146.id"
+    );
+
+    /// The template and samples are the published contract files, and filling in the sample
+    /// UUIDs the way the writer does gives the sample grub.cfg byte for byte.
+    #[test]
+    fn grub_template_renders_the_published_sample() {
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        assert_eq!(
+            digest(GRUB_FALLBACK_TEMPLATE.as_bytes()),
+            "c8be10858063208fb3b165a5353dd68b5c7595a6bccc25c14cdebb1fec2dccd3"
+        );
+        assert_eq!(
+            digest(SAMPLE_GRUB),
+            "4015daa1c12acef16ac45e3324e84981ba46fe947f1f60400fa223b553c52ab1"
+        );
+        assert_eq!(
+            digest(SAMPLE_MARKER),
+            "85dd5c1e3aea078ade76d661da2ccb3d89eb81ecc63a753906061c90db0bc7e6"
+        );
+        let rendered = GRUB_FALLBACK_TEMPLATE
+            .replace("{BOOT_UUID}", "727D-50FB")
+            .replace("{DATA_UUID}", "0823EF177FA29146");
+        assert_eq!(rendered.as_bytes(), SAMPLE_GRUB);
+        // The writer's marker text, for the sample data UUID.
+        let writer_marker = HELPER
+            .lines()
+            .find(|line| line.contains("crispawn.usb_media"))
+            .unwrap();
+        assert!(writer_marker.contains(
+            r#"'{"kind": "crispawn.usb_media", "data_uuid": "' + $dataUuid + '"}' + "`n""#
+        ));
+        assert_eq!(
+            format!(
+                r#"{{"kind": "crispawn.usb_media", "data_uuid": "{}"}}"#,
+                "0823EF177FA29146"
+            ) + "\n",
+            String::from_utf8(SAMPLE_MARKER.to_vec()).unwrap()
+        );
+    }
+
+    #[test]
+    fn only_an_iso_declaring_the_capability_gets_the_fallback_layout() {
+        assert_eq!(grub_template(&[]), None);
+        let others = vec!["processing.auto".to_owned(), "ui.gui".to_owned()];
+        assert_eq!(grub_template(&others), None);
+        let mut declared = others.clone();
+        declared.push(GRUB_FALLBACK_CAPABILITY.to_owned());
+        assert_eq!(grub_template(&declared), Some(GRUB_FALLBACK_TEMPLATE));
+    }
+
+    #[test]
+    fn result_must_record_the_requested_grub_layout() {
+        let fallback = json!({
+            "data_uuid": "0823EF177FA29146",
+            "grub_layout": "fallback_v1",
+            "media_marker": "crispawn-media-0823EF177FA29146.id",
+        });
+        let legacy =
+            json!({"data_uuid": "0823EF177FA29146", "grub_layout": "legacy", "media_marker": null});
+        assert!(check_grub_layout(&fallback, true).is_ok());
+        assert!(check_grub_layout(&legacy, false).is_ok());
+        assert!(check_grub_layout(&legacy, true).is_err());
+        assert!(check_grub_layout(&fallback, false).is_err());
+        for (key, value) in [
+            ("media_marker", json!("crispawn-media-1111111111111111.id")),
+            ("media_marker", json!("crispawn-media-0823ef177fa29146.id")),
+            ("data_uuid", json!("0823ef177fa29146")),
+            ("media_marker", Value::Null),
+        ] {
+            let mut broken = fallback.clone();
+            broken[key] = value;
+            assert!(check_grub_layout(&broken, true).is_err(), "{key}");
+        }
     }
 
     #[test]

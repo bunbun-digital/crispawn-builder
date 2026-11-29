@@ -37,6 +37,8 @@ CRISPAWN BuilderはWindowsでCRISPAWN LiveOSの起動用USBを作るアプリで
 
 **安全な取り外しと「修復が必要」の印。** 書き込みが成功したら、全体のセットアップでも起動用ISOだけの更新でも、書き込み処理が起動領域とNTFS保存領域のキャッシュを書き出してマウントを解除します。ほかのプログラムが開いているボリュームは、書き出しだけを行います。**完了**画面には「安全に取り外す」ボタンが出ます。押すと、Windowsの「ハードウェアの安全な取り外し」と同じようにディスクを取り外せる状態にします。USBを開いているエクスプローラーのウィンドウなどがあって取り外せないときは、その旨を表示します。閉じてから、もう一度押してください。安全な取り外しをせずに抜くと、NTFS保存領域に「修復が必要」の印（ダーティビット）が付くことがあり、CRISPAWNは起動を止めます。この印はWindowsが管理者にしか知らせないため、書き込み処理がWindowsの許可の後、何かを変更する前に確認します。印のあるボリュームには書き込みません。Builderは、管理者として開いたコマンドプロンプトで`chkdsk X: /f`を実行するか、エクスプローラーの「プロパティ」→「ツール」→「チェック」で修復する方法を案内します。`result.json`の`volumes_closed`には、ボリュームごとに`dismounted`、`flushed`、`failed: <理由>`のいずれかを記録します。
 
+**起動の予備経路。** ファームウェアがUSBの起動エントリーを書き換えると、GRUBが`grub>`で止まることがあります。ISOの`release-capabilities.json`がGRUBの予備経路に対応すると宣言していれば、Builderは全体のセットアップでも起動用ISOだけの更新でも、CRISPAWNの予備経路つき`grub.cfg`を書き込みます。この`grub.cfg`は、起動領域をFATのシリアル番号で探し、見つからなければESP直下の目印ファイル`crispawn-media-<NTFSのシリアル番号>.id`で、それでも見つからなければGRUB自身のルートで探します。どれでも見つからないときは、失敗を知らせるメニューを表示します。`EFI\BOOT`、`EFI\debian`、`boot\grub`には同じ内容を書きます。どちらのシリアル番号も書き込み時にディスクから読み、ほかの`crispawn-media-*.id`は削除します。対応を宣言していないISOでは、これまでの`grub.cfg`のままです。`result.json`には`grub_layout`（`fallback_v1`または`legacy`）と`media_marker`を記録します。
+
 **ローカルのISO。** 「詳細設定」の「ローカルのISOファイルを使う」を選ぶと、GitHubの公開リリースの代わりにこのPCのISOを書き込めます。検証は`efi-extract`と同じです。カーネル、shim、GRUB、MokManagerが`data/debian-base-boot.json`の期待値と一致し、CRISPAWNのUSBデータ構成を持つISOだけを受け付けます。表示する版は、ISOの`release-capabilities.json`にある`release_id`です。
 
 「読み戻し確認を省略する」はLiveOSの**バックアップ時**の設定です。Builderが起動用USBを作る際の照合は省略しません。設定に対応しない公開ISOでは選択できません。

@@ -7,7 +7,10 @@ $ErrorActionPreference = 'Stop'
 try {
 $request = Get-Content -LiteralPath $RequestPath -Raw | ConvertFrom-Json
 $expectedKeys = @('iso','efi_dir','iso_sha256','efi_sha256','disk_number','disk_unique_id','disk_bytes','report_dir')
-$actualKeys = @($request.PSObject.Properties.Name | Sort-Object) -join ','
+# grub_template is optional: the Builder sends the CRISPAWN grub.cfg fallback template
+# (contract grub-fallback v1) only for an ISO that declares support for it.
+$optionalKeys = @('grub_template')
+$actualKeys = @($request.PSObject.Properties.Name | Where-Object { $_ -cnotin $optionalKeys } | Sort-Object) -join ','
 $baseKeys = @($expectedKeys | Sort-Object) -join ','
 $selectedKeys = @('disk_path','serial_number','layout_stamp','initialize','erase_crispawn_data')
 $selectedBaseKeys = @($expectedKeys + $selectedKeys | Sort-Object) -join ','
@@ -15,6 +18,15 @@ if ($actualKeys -cnotin @($baseKeys,$selectedBaseKeys)) {
     throw 'Invalid Builder USB request.'
 }
 $hasSelection = $actualKeys -ceq $selectedBaseKeys
+$grubTemplate = $null
+if ($request.PSObject.Properties.Name -ccontains 'grub_template') {
+    $grubTemplate = [string]$request.grub_template
+    # ASCII with LF line endings, both placeholders, and nothing that could be another template.
+    if ($grubTemplate.Length -lt 64 -or $grubTemplate.Length -gt 16384 -or $grubTemplate -cmatch '[^\x0A\x20-\x7E]' -or
+        !$grubTemplate.EndsWith("`n") -or !$grubTemplate.Contains('{BOOT_UUID}') -or !$grubTemplate.Contains('{DATA_UUID}')) {
+        throw 'Invalid Builder GRUB template.'
+    }
+}
 # LiveOS reads settings from the boot volume before the ISO's own; the Builder embeds them in the ISO.
 $EspSettingsNames = @('crispawn-config.json','perfect-backup.json')
 $initialize = $hasSelection -and [bool]$request.initialize
@@ -681,6 +693,16 @@ function Invoke-UsbWrite {
             $bootCount++
         }
         Report-Progress 'writingBoot' 93
+        # The fallback layout (contract grub-fallback v1) also finds this ESP by a marker file
+        # named after the data volume, or by GRUB's own root, when the firmware changed the
+        # boot entry or the FAT serial no longer matches. Both UUIDs are read from this disk now.
+        $grubLayout = 'legacy'
+        $mediaMarker = $null
+        if ($null -ne $grubTemplate) {
+            $grubLayout = 'fallback_v1'
+            $mediaMarker = 'crispawn-media-' + $dataUuid + '.id'
+            $cfg = $grubTemplate.Replace('{BOOT_UUID}', $bootUuid).Replace('{DATA_UUID}', $dataUuid)
+        } else {
         $cfg = @"
 echo PB_USB_GRUB_START uuid=$bootUuid iso=$isoName
 search --no-floppy --fs-uuid --set=pbroot $bootUuid
@@ -691,11 +713,28 @@ boot
 echo PB_USB_BOOT_FAILED
 sleep 30
 "@
+        }
+        $cfgBytes = [Text.Encoding]::ASCII.GetBytes($cfg)
         foreach ($path in @('EFI\BOOT\grub.cfg','EFI\debian\grub.cfg','boot\grub\grub.cfg')) {
             $null = Assert-Target
             $destination = Join-Path $mount $path
-            [IO.File]::WriteAllText($destination,$cfg,[Text.Encoding]::ASCII)
-            if ([IO.File]::ReadAllText($destination) -cne $cfg) { throw 'GRUB media readback mismatch.' }
+            [IO.File]::WriteAllBytes($destination, $cfgBytes)
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($destination)) -cne [Convert]::ToBase64String($cfgBytes)) {
+                throw 'GRUB media readback mismatch.'
+            }
+        }
+        if ($mediaMarker) {
+            # One marker only: a marker left by another data volume could make GRUB pick this ESP
+            # for the wrong disk, and a name that differs only in case is created again.
+            Get-ChildItem -LiteralPath $mount -File -Force | Where-Object { $_.Name -like 'crispawn-media-*.id' } |
+                ForEach-Object { $null = Assert-Target; Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
+            $markerBytes = [Text.Encoding]::ASCII.GetBytes('{"kind": "crispawn.usb_media", "data_uuid": "' + $dataUuid + '"}' + "`n")
+            $markerPath = Join-Path $mount $mediaMarker
+            [IO.File]::WriteAllBytes($markerPath, $markerBytes)
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($markerPath)) -cne [Convert]::ToBase64String($markerBytes) -or
+                (Get-Item -LiteralPath $markerPath -Force).Name -cne $mediaMarker) {
+                throw 'Media marker readback mismatch.'
+            }
         }
         Report-Progress 'verifyingFinal' 95
         if ((FileHash $isoTarget) -cne $request.iso_sha256) { throw 'Final ISO readback mismatch.' }
@@ -746,6 +785,8 @@ sleep 30
             data_directory = 'crispawn'
             readback_verified = $true
             ntfs_dirty_verified = $true
+            grub_layout = $grubLayout
+            media_marker = $mediaMarker
         }
     } catch {
         [IO.File]::WriteAllText((Join-Path $reportDir 'failure.txt'),
