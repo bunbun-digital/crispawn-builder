@@ -358,8 +358,8 @@ $request.erase_crispawn_data = $false
 
 # Full boot ISO update of a prepared disk. Junctions to fixture folders stand in for mounted volumes.
 $script:mockParts = @($esp, $data)
-$script:mockSerial = [UInt64]0x1122334455667788
-$script:mockFatSerial = [UInt32]2712847316
+$script:mockSerial = [UInt64]0x0823EF177FA29146
+$script:mockFatSerial = [UInt32]0x727D50FB
 function Add-PartitionAccessPath { [CmdletBinding()] param([int]$DiskNumber,[int]$PartitionNumber,[string]$AccessPath)
     $script:calls.Add('mount:' + $PartitionNumber)
     $target = if ($PartitionNumber -eq $script:targetData.PartitionNumber) { $dataRoot } else { $espRoot }
@@ -452,6 +452,34 @@ $request.iso_sha256 = (Get-FileHash -LiteralPath $updatedIso -Algorithm SHA256).
 $script:mockDataVolume.FileSystemLabel = 'Backup3TB'
 $before = Get-BackupFixtureState
 [IO.File]::WriteAllText((Join-Path $espRoot 'crispawn-config.json'), '{}')
+# GRUB fallback layout (contract grub-fallback v1). The mock serials are the contract's sample
+# UUIDs, so the writer must render the sample grub.cfg and marker byte for byte.
+function Set-RequestField([string]$name, $value) {
+    if ($request -is [Collections.IDictionary]) {
+        if ($null -eq $value) { $request.Remove($name) } else { $request[$name] = $value }
+    } elseif ($null -eq $value) {
+        $request.PSObject.Properties.Remove($name)
+    } else {
+        $request | Add-Member -NotePropertyName $name -NotePropertyValue $value -Force
+    }
+}
+function Get-FileBase64([string]$path) { return [Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) }
+$grubFixtures = Join-Path $PSScriptRoot 'fixtures\grub-fallback'
+$grubTemplatePath = Join-Path $PSScriptRoot '..\crates\builder-core\assets\grub-fallback-v1.cfg.template'
+if (!(Test-Path -LiteralPath $grubTemplatePath)) { $grubTemplatePath = Join-Path $PSScriptRoot 'grub-fallback-v1.cfg.template' }
+$grubTemplate = [IO.File]::ReadAllText($grubTemplatePath)
+$sampleGrub = Get-FileBase64 (Join-Path $grubFixtures 'sample-grub.cfg')
+$sampleMarkerName = 'crispawn-media-0823EF177FA29146.id'
+$sampleMarker = Get-FileBase64 (Join-Path $grubFixtures ('sample-' + $sampleMarkerName))
+$grubPaths = @('EFI\BOOT\grub.cfg','EFI\debian\grub.cfg','boot\grub\grub.cfg')
+# Media made by an older Builder: legacy grub.cfg files and a marker of another data volume.
+foreach ($grubPath in $grubPaths) {
+    $file = Join-Path $espRoot $grubPath
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path $file)
+    [IO.File]::WriteAllText($file, "legacy`n")
+}
+[IO.File]::WriteAllText((Join-Path $espRoot 'crispawn-media-1111111111111111.id'), 'stale')
+Set-RequestField 'grub_template' $grubTemplate
 $runReport = New-MockWrite
 $result = . $helper -RequestPath $requestPath -Preflight
 if ($result -ne 'USB_PREFLIGHT_OK') { throw 'Renamed prepared USB preflight failed.' }
@@ -468,7 +496,7 @@ if ((FileHash (Join-Path $espRoot 'crispawn.iso')) -cne $request.iso_sha256) { t
 $preservation = $written.ntfs_preservation
 if (!$written.ntfs_preserved -or !$preservation.verified -or
     $preservation.partition_offset -ne $data.Offset -or $preservation.partition_bytes -ne $data.Size -or
-    $preservation.volume_serial -cne '1122334455667788' -or $preservation.backup_count -ne 5 -or
+    $preservation.volume_serial -cne '0823EF177FA29146' -or $preservation.backup_count -ne 5 -or
     (@($preservation.backups) -join ',') -cne "$archiveOnlySet,2026-11-01-pc1,2026-11-20-pc2,$markedSession-00,$malformedSession-00" -or
     $preservation.entry_count -ne 14 -or $preservation.untrusted_entry_count -ne 3 -or
     $preservation.previous_volume_label -cne 'Backup3TB' -or
@@ -504,6 +532,31 @@ if ($closed.esp -cne 'flushed' -or $closed.data -cne 'dismounted' -or
     throw 'The written volumes were not flushed and dismounted for removal.'
 }
 $script:mockInUse = @()
+# The ISO-only update rewrote all three grub.cfg files and left exactly the sample marker.
+foreach ($grubPath in $grubPaths) {
+    if ((Get-FileBase64 (Join-Path $espRoot $grubPath)) -cne $sampleGrub) { throw "The fallback grub.cfg differs from the contract sample: $grubPath" }
+}
+$mediaMarkers = @(Get-ChildItem -LiteralPath $espRoot -File | Where-Object { $_.Name -like 'crispawn-media-*.id' })
+if ($mediaMarkers.Count -ne 1 -or $mediaMarkers[0].Name -cne $sampleMarkerName -or (Get-FileBase64 $mediaMarkers[0].FullName) -cne $sampleMarker) {
+    throw 'The media marker differs from the contract sample, or a stale marker remained.'
+}
+if ($written.grub_layout -cne 'fallback_v1' -or $written.media_marker -cne $sampleMarkerName) {
+    throw 'result.json does not record the fallback GRUB layout.'
+}
+# An ISO that does not declare the fallback keeps the legacy grub.cfg.
+Set-RequestField 'grub_template' $null
+$runReport = New-MockWrite
+$null = . $helper -RequestPath $requestPath -Preflight
+Set-Item -Path function:Read-Sector -Value $mockReadSector
+Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
+Invoke-UsbWrite
+$written = Get-Content -LiteralPath (Join-Path $runReport 'result.json') -Raw | ConvertFrom-Json
+$legacyCfg = [IO.File]::ReadAllText((Join-Path $espRoot 'EFI\debian\grub.cfg'))
+$legacyCopies = @($grubPaths | ForEach-Object { Get-FileBase64 (Join-Path $espRoot $_) } | Sort-Object -Unique)
+if ($written.grub_layout -cne 'legacy' -or $null -ne $written.media_marker -or $legacyCopies.Count -ne 1 -or
+    !$legacyCfg.Contains('search --no-floppy --fs-uuid --set=pbroot 727D-50FB') -or $legacyCfg.Contains('crispawn-media-')) {
+    throw 'An ISO without the GRUB fallback capability did not keep the legacy grub.cfg.'
+}
 # A backup file that changes during the update stops the write before result.json.
 $request.iso = $iso
 $request.iso_sha256 = $hash

@@ -1,0 +1,64 @@
+serial --unit=0 --speed=115200
+terminal_input console serial
+terminal_output console serial
+echo PB_USB_GRUB_START uuid={BOOT_UUID} iso=crispawn.iso
+set pbfound=
+set pbuuid=
+if search --no-floppy --fs-uuid --set=pbroot {BOOT_UUID}; then
+ set pbfound=uuid
+ set pbuuid={BOOT_UUID}
+elif search --no-floppy --file --set=pbroot /crispawn-media-{DATA_UUID}.id; then
+ set pbfound=marker
+elif [ -n "$root" -a -f ($root)/crispawn.iso ]; then
+ set pbroot=$root
+ set pbfound=root
+fi
+if [ -n "$pbfound" -a "$pbfound" != uuid ]; then
+ probe --fs-uuid --set=pbuuid ($pbroot)
+fi
+echo PB_USB_GRUB_ROOT found=$pbfound root=$pbroot uuid=$pbuuid
+if [ -n "$pbuuid" ]; then
+ if loopback loop ($pbroot)/crispawn.iso; then
+  if linux (loop)/boot/bzImage quiet ignore_loglevel console=ttyS0,115200n8 logo.nologo vt.global_cursor_default=0 net.ifnames=0 rdinit=/init pb.live=1 pb.boot_uuid=$pbuuid pb.data_uuid={DATA_UUID} pb.require_secure_boot=1 module.sig_enforce=1; then
+   if initrd (loop)/boot/initrd; then
+    set color_normal=white/white
+    set color_highlight=white/white
+    set gfxpayload=keep
+    for pbmode in 1024x768 800x600 1280x720 1920x1080; do
+        set gfxmode=$pbmode
+        if terminal_output gfxterm serial; then
+          background_image --mode normal (loop)/boot/splash-$pbmode.png
+          clear
+          break
+        fi
+    done
+    boot
+   fi
+  fi
+ fi
+fi
+set color_normal=light-gray/black
+set color_highlight=black/light-gray
+terminal_output console serial
+echo PB_USB_BOOT_FAILED found=$pbfound root=$pbroot uuid=$pbuuid
+echo
+echo 'CRISPAWN could not start from this disk.'
+echo 'Boot volume {BOOT_UUID} or /crispawn.iso was not found or could not be loaded.'
+echo 'Choose the disk again from the firmware boot menu (for example F12),'
+echo 'or remove an old boot entry for this disk in the firmware setup.'
+echo 'Nothing has been written to any disk.'
+echo
+set timeout=-1
+set default=0
+menuentry 'Try again' {
+ configfile $prefix/grub.cfg
+}
+menuentry 'Firmware setup' {
+ fwsetup
+}
+menuentry 'Restart' {
+ reboot
+}
+menuentry 'Power off' {
+ halt
+}

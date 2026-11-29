@@ -104,6 +104,11 @@ try {
     $null = New-Item -ItemType Directory -Path $tests
     Copy-Item -LiteralPath (Join-Path $repo 'tests\usb-writer-preflight.ps1') -Destination $tests
     Copy-Item -LiteralPath (Join-Path $repo 'crates\builder-core\src\usb_writer.ps1') -Destination $tests
+    # The preflight renders the GRUB fallback template and compares it with the contract samples.
+    Copy-Item -LiteralPath (Join-Path $repo 'crates\builder-core\assets\grub-fallback-v1.cfg.template') -Destination $tests
+    $grubFixtures = Join-Path $tests 'fixtures\grub-fallback'
+    $null = New-Item -ItemType Directory -Path $grubFixtures
+    Copy-Item -Path (Join-Path $repo 'tests\fixtures\grub-fallback\*') -Destination $grubFixtures
 
     # Sign before hashing so the manifest describes the files as shipped.
     $signatures = [ordered]@{}
