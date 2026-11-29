@@ -101,7 +101,264 @@ function Wait-DataVolumeClean {
     return $false
 }
 $CrispawnLabels = @('CRISPAWN','PERFECTBACKUP')
+# BEGIN backup-inventory
+# Shared with the read-only USB inventory in usb.rs, which runs this section unchanged.
+# It only reads: nothing here creates, renames, rewrites or deletes a file.
 $CrispawnDirectories = @('crispawn','perfect-backup')
+# CRISPAWN writes crispawn\untrusted\<session_id>-NTFS_VERIFY_FAILED.json when a backup
+# read back after an RO remount differs from what was written (stale ntfs3 VDL).
+$UntrustedMarkerSuffix = '-NTFS_VERIFY_FAILED.json'
+$UntrustedMarkerMaxBytes = 1048576
+# crispawn\backups, or the legacy perfect-backup\backups.
+function Get-BackupsDirectory([string]$volumeRoot) {
+    foreach ($name in $CrispawnDirectories) {
+        $directory = [IO.Path]::Combine($volumeRoot, $name, 'backups')
+        if ([IO.Directory]::Exists($directory)) { return $directory }
+    }
+    return $null
+}
+# Markers are always in crispawn\untrusted, also beside a legacy perfect-backup\ tree.
+function Get-UntrustedDirectory([string]$volumeRoot) {
+    return [IO.Path]::Combine($volumeRoot, 'crispawn', 'untrusted')
+}
+function Get-FileSha256([string]$path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+    try {
+        return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
+    } finally { $stream.Dispose(); $sha.Dispose() }
+}
+# Every entry below $root, in ordinal order, with the bytes of its files.
+# Enumeration reads the parent's directory index, which NTFS updates lazily: a
+# directory's time there can change later although nothing was written. Directories
+# are recorded by name only; each file's own size and time are read after a refresh.
+function Get-TreeListing([string]$root, [bool]$hashFiles) {
+    $entries = [Collections.Generic.List[string]]::new()
+    [UInt64]$bytes = 0
+    if ($root -and [IO.Directory]::Exists($root)) {
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($root)
+        while ($pending.Count -gt 0) {
+            foreach ($item in ([IO.DirectoryInfo]::new($pending.Pop())).GetFileSystemInfos()) {
+                $relative = $item.FullName.Substring($root.Length)
+                if ($item -is [IO.DirectoryInfo]) {
+                    $entries.Add('d|' + $relative)
+                    if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item.FullName) }
+                } else {
+                    $file = [IO.FileInfo]::new($item.FullName)
+                    $file.Refresh()
+                    $seconds = [Math]::Floor($file.LastWriteTimeUtc.Ticks / 10000000)
+                    $line = 'f|' + $relative + '|' + $file.Length + '|' + $seconds
+                    if ($hashFiles) { $line += '|' + (Get-FileSha256 $file.FullName) }
+                    $entries.Add($line)
+                    $bytes += [UInt64]$file.Length
+                }
+            }
+        }
+    }
+    $sorted = $entries.ToArray()
+    [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sorted -join "`n")))).Replace('-','').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    return [ordered]@{ entry_count = $sorted.Count; bytes = $bytes; sha256 = $digest }
+}
+# Marker contract, schema 1 (CRISPAWN engine ntfs_verify::marker_bytes). A session id is
+# 32 lowercase hex characters. A backup session writes one archive folder per disk,
+# <backup_directory>/<session_id>-<NN> with a zero-based disk index of two or more digits;
+# archives entries are those folders relative to the volume root, with '/' separators.
+# An untrusted flag is a warning, not a block: whenever a match is uncertain, the set is
+# flagged. Names are compared case-insensitively in ASCII only, because NTFS on Windows
+# lets a user rename a folder's case.
+# TODO: also read crispawn\sessions\<session_id>.json disks[].archive once a release needs
+# archive folders that do not follow <session_id>-<NN>.
+$MarkerKind = 'crispawn.ntfs_verify_failed'
+$SessionIdPattern = '^[0-9a-f]{32}$'
+$SessionFolderPattern = '^([0-9a-f]{32})-[0-9]{2,}$'
+$ArchivePrefix = 'crispawn/backups/'
+# Lowercases A-Z only, so no other character can compare equal to an ASCII one.
+function Get-AsciiFolded([string]$value) {
+    return [regex]::Replace($value, '[A-Z]', { param($m) $m.Value.ToLowerInvariant() })
+}
+function Test-MarkerFileName([string]$name) {
+    return $name.Length -gt $UntrustedMarkerSuffix.Length -and
+        (Get-AsciiFolded $name).EndsWith((Get-AsciiFolded $UntrustedMarkerSuffix), [StringComparison]::Ordinal)
+}
+function Get-JsonField($object, [string]$name) {
+    $field = $object.PSObject.Properties[$name]
+    if ($field) { return ,$field.Value }
+    return $null
+}
+function Test-IntegerValue($value) { return $value -is [int] -or $value -is [long] }
+# Relative to the volume root: no leading or trailing '/', and no empty, '.' or '..' part.
+function Test-ArchivePath([string]$archive) {
+    if (!$archive -or $archive.StartsWith('/') -or $archive.EndsWith('/')) { return $false }
+    foreach ($part in $archive.Split('/')) { if (!$part -or $part -eq '.' -or $part -eq '..') { return $false } }
+    return $true
+}
+# One marker. Whatever it names is kept even when another field is wrong, and the session
+# id in its file name always counts, also when the file cannot be parsed. Any departure
+# from the contract is reported as a warning; it never makes a set trusted. Session ids
+# are kept ASCII-lowercased for matching.
+function Read-UntrustedMarker([string]$path) {
+    $name = [IO.Path]::GetFileName($path)
+    $sessions = [Collections.Generic.List[string]]::new()
+    $archives = [Collections.Generic.List[string]]::new()
+    $issues = [Collections.Generic.List[string]]::new()
+    $fileSession = Get-AsciiFolded $name.Substring(0, $name.Length - $UntrustedMarkerSuffix.Length)
+    if ($fileSession -cmatch $SessionIdPattern) { $sessions.Add($fileSession) }
+    else { $issues.Add('the file name does not start with a session id') }
+    $failureCount = $null
+    $filesChecked = $null
+    try {
+        if (([IO.FileInfo]::new($path)).Length -gt $UntrustedMarkerMaxBytes) { throw 'the file is larger than 1 MiB' }
+        $marker = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -eq $marker -or $marker -isnot [Management.Automation.PSCustomObject]) { throw 'it is not a JSON object' }
+        $session = Get-JsonField $marker 'session_id'
+        $folded = if ($session -is [string]) { Get-AsciiFolded $session } else { $null }
+        if ($folded -cnotmatch $SessionIdPattern) {
+            $issues.Add('session_id is not 32 hexadecimal characters')
+        } else {
+            if (!$sessions.Contains($folded)) { $sessions.Add($folded) }
+            if ($session -cne $folded) { $issues.Add('session_id is not lowercase') }
+            if ($folded -cne $fileSession) { $issues.Add('session_id differs from the file name') }
+        }
+        $listed = Get-JsonField $marker 'archives'
+        if ($listed -isnot [Array]) { $issues.Add('archives is not a list') }
+        else {
+            foreach ($archive in $listed) {
+                if ($archive -isnot [string] -or !(Test-ArchivePath $archive)) {
+                    $issues.Add('archives holds an entry that is not a relative folder path')
+                } elseif (!$archives.Contains($archive)) { $archives.Add($archive) }
+            }
+        }
+        $schema = Get-JsonField $marker 'schema_version'
+        if (!((Test-IntegerValue $schema) -and $schema -eq 1)) { $issues.Add('schema_version is not 1') }
+        if ((Get-JsonField $marker 'kind') -cne $MarkerKind) { $issues.Add('kind is not ' + $MarkerKind) }
+        $created = Get-JsonField $marker 'created_unix_ms'
+        if ($created -isnot [string] -or $created -cnotmatch '^[0-9]+$') { $issues.Add('created_unix_ms is not a decimal string') }
+        $failures = Get-JsonField $marker 'failures'
+        if ($failures -isnot [Array] -or @($failures | Where-Object { $_ -isnot [string] }).Count -gt 0) {
+            $issues.Add('failures is not a list of strings')
+        } else { $failureCount = $failures.Count }
+        $checked = Get-JsonField $marker 'files_checked'
+        if ((Test-IntegerValue $checked) -and $checked -ge 0) { $filesChecked = [long]$checked }
+        else { $issues.Add('files_checked is not a count') }
+    } catch {
+        $reason = [string]$_.Exception.Message
+        if ($reason.Length -gt 160) { $reason = $reason.Substring(0, 160) + '...' }
+        $issues.Add('it could not be read (' + $reason + ')')
+    }
+    return [ordered]@{
+        file = $name
+        session_ids = [string[]]$sessions.ToArray()
+        archives = [string[]]$archives.ToArray()
+        failure_count = $failureCount
+        files_checked = $filesChecked
+        warning = if ($issues.Count) { 'The marker does not follow the contract: ' + ($issues -join '; ') + '.' } else { $null }
+    }
+}
+# How a marker names a set, or $null:
+# - 'archive': archives lists the set's path (crispawn/backups/<folder>);
+# - 'session': the folder is <session_id>-<NN> for a session the marker names;
+# - 'prefix': an archives entry whose last component is the folder name, under another
+#   prefix. Such a folder is flagged too, with a warning.
+function Get-MarkerMatch($marker, [string]$set, [string]$archivePath) {
+    $setKey = Get-AsciiFolded $set
+    $pathKey = Get-AsciiFolded $archivePath
+    $otherPrefix = $null
+    foreach ($archive in $marker.archives) {
+        $key = Get-AsciiFolded $archive
+        if ($key -ceq $pathKey) { return @{ kind = 'archive' } }
+        if (!$otherPrefix -and $key.Substring($key.LastIndexOf('/') + 1) -ceq $setKey) { $otherPrefix = $archive }
+    }
+    $folder = [regex]::Match($setKey, $SessionFolderPattern)
+    if ($folder.Success -and ($marker.session_ids -ccontains $folder.Groups[1].Value)) { return @{ kind = 'session' } }
+    if ($otherPrefix) { return @{ kind = 'prefix'; entry = $otherPrefix } }
+    return $null
+}
+# Backup sets (the entries of backups\) and the markers that make them untrusted.
+# The tree listing of backups\ is left to Get-BackupInventory, so the USB list stays fast.
+function Get-BackupTrust([string]$volumeRoot) {
+    $backups = Get-BackupsDirectory $volumeRoot
+    $untrusted = Get-UntrustedDirectory $volumeRoot
+    $names = [string[]]@()
+    $markers = @()
+    $warnings = [Collections.Generic.List[string]]::new()
+    if ($backups) {
+        $names = [string[]]@([IO.Directory]::GetFileSystemEntries($backups) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+    }
+    if ([IO.File]::Exists($untrusted)) {
+        $warnings.Add('untrusted is a file, not a folder; no marker could be read.')
+    } elseif ([IO.Directory]::Exists($untrusted)) {
+        if (([IO.DirectoryInfo]::new($untrusted)).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $warnings.Add('untrusted is a link, not a folder; no marker was read.')
+        } else {
+            $files = [string[]]@([IO.Directory]::GetFiles($untrusted) | Where-Object {
+                Test-MarkerFileName ([IO.Path]::GetFileName($_))
+            })
+            [Array]::Sort($files, [StringComparer]::Ordinal)
+            $markers = @($files | ForEach-Object { Read-UntrustedMarker $_ })
+        }
+    }
+    foreach ($marker in $markers) {
+        if ($marker.warning) { $warnings.Add($marker.file + ': ' + $marker.warning) }
+    }
+    # Archive paths as markers write them: relative to the volume root, '/' separated.
+    # Shipped markers never name a legacy perfect-backup\ folder, which therefore matches by
+    # session, or by folder name with a warning.
+    $prefix = $ArchivePrefix
+    if ($backups) {
+        $parent = $backups.Substring(0, $backups.Length - '\backups'.Length)
+        $prefix = $parent.Substring($parent.LastIndexOf('\') + 1) + '/backups/'
+    }
+    $sets = @($names | ForEach-Object {
+        $set = $_
+        $hits = [Collections.Generic.List[string]]::new()
+        foreach ($marker in $markers) {
+            $match = Get-MarkerMatch $marker $set ($prefix + $set)
+            if (!$match) { continue }
+            $hits.Add($marker.file)
+            if ($match.kind -ceq 'prefix') {
+                $warnings.Add($marker.file + ': archives entry ' + $match.entry + ' does not start with ' + $prefix +
+                    '; it is matched to the backup folder ' + $set + ' by its name.')
+            }
+        }
+        [ordered]@{ name = $set; untrusted = $hits.Count -gt 0; markers = [string[]]$hits.ToArray() }
+    })
+    return [ordered]@{
+        backups_directory = $backups
+        untrusted_directory = $untrusted
+        backups = $names
+        backup_sets = $sets
+        untrusted_backup_count = @($sets | Where-Object { $_.untrusted }).Count
+        untrusted_markers = $markers
+        marker_warnings = [string[]]$warnings.ToArray()
+    }
+}
+# Everything an ISO-only update keeps: backups\ by listing, and untrusted\ by listing
+# and content, so a marker that is renamed, rewritten or removed is detected.
+function Get-BackupInventory([string]$volumeRoot) {
+    $trust = Get-BackupTrust $volumeRoot
+    $listing = Get-TreeListing $trust.backups_directory $false
+    $markerListing = Get-TreeListing $trust.untrusted_directory $true
+    return [ordered]@{
+        backups = $trust.backups
+        backup_count = $trust.backups.Count
+        backup_bytes = $listing.bytes
+        entry_count = $listing.entry_count
+        listing_sha256 = $listing.sha256
+        backup_sets = $trust.backup_sets
+        untrusted_backup_count = $trust.untrusted_backup_count
+        untrusted_markers = $trust.untrusted_markers
+        marker_warnings = $trust.marker_warnings
+        untrusted_entry_count = $markerListing.entry_count
+        untrusted_listing_sha256 = $markerListing.sha256
+    }
+}
+# END backup-inventory
 # Root entry names of a volume, read through its volume GUID path without mounting it.
 # Throws when the volume cannot be read, so an unreadable volume is never taken as empty.
 function Get-VolumeRootNames($volume) {
@@ -275,71 +532,21 @@ function Read-Sector([UInt64]$offset) {
         return ,$bytes
     } finally { $stream.Dispose() }
 }
-# Every entry below crispawn\backups (or the legacy perfect-backup\backups), read only.
-function Get-BackupListing([string]$dataMount) {
-    $backups = $null
-    foreach ($name in $CrispawnDirectories) {
-        $candidate = Join-Path (Join-Path $dataMount $name) 'backups'
-        if (Test-Path -LiteralPath $candidate -PathType Container) { $backups = $candidate; break }
-    }
-    $names = @()
-    $entries = [Collections.Generic.List[string]]::new()
-    [UInt64]$bytes = 0
-    if ($backups) {
-        $names = @([IO.Directory]::GetFileSystemEntries($backups) | ForEach-Object { [IO.Path]::GetFileName($_) })
-        [Array]::Sort($names, [StringComparer]::Ordinal)
-        $pending = [Collections.Generic.Stack[string]]::new()
-        $pending.Push($backups)
-        while ($pending.Count -gt 0) {
-            foreach ($item in ([IO.DirectoryInfo]::new($pending.Pop())).GetFileSystemInfos()) {
-                $relative = $item.FullName.Substring($backups.Length)
-                # Enumeration reads the parent's directory index, which NTFS updates lazily:
-                # a directory's time there can change later although nothing was written.
-                # Record directories by name only, and read each file's own size and time.
-                if ($item -is [IO.DirectoryInfo]) {
-                    $entries.Add('d|' + $relative)
-                    if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item.FullName) }
-                } else {
-                    $file = [IO.FileInfo]::new($item.FullName)
-                    $file.Refresh()
-                    $seconds = [Math]::Floor($file.LastWriteTimeUtc.Ticks / 10000000)
-                    $entries.Add('f|' + $relative + '|' + $file.Length + '|' + $seconds)
-                    $bytes += [UInt64]$file.Length
-                }
-            }
-        }
-    }
-    $sorted = $entries.ToArray()
-    [Array]::Sort($sorted, [StringComparer]::Ordinal)
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try {
-        $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($sorted -join "`n")))).Replace('-','').ToLowerInvariant()
-    } finally { $sha.Dispose() }
-    return [ordered]@{
-        backups = $names
-        backup_count = $names.Count
-        backup_bytes = $bytes
-        entry_count = $sorted.Count
-        listing_sha256 = $digest
-    }
-}
 # What must not change when only the boot ISO is updated.
 function Get-NtfsSnapshot([string]$dataMount) {
     $disk = Assert-Target
     $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $script:targetData.PartitionNumber -ErrorAction Stop
     $sector = Read-Sector $partition.Offset
-    $listing = Get-BackupListing $dataMount
-    return [ordered]@{
+    $snapshot = [ordered]@{
         partition_number = [int]$partition.PartitionNumber
         partition_offset = [UInt64]$partition.Offset
         partition_bytes = [UInt64]$partition.Size
         volume_serial = [BitConverter]::ToUInt64($sector,72).ToString('X16')
-        backups = $listing.backups
-        backup_count = $listing.backup_count
-        backup_bytes = $listing.backup_bytes
-        entry_count = $listing.entry_count
-        listing_sha256 = $listing.listing_sha256
     }
+    # Backups, untrusted markers and the sets they name; markers count as backup data.
+    $inventory = Get-BackupInventory $dataMount
+    foreach ($key in $inventory.Keys) { $snapshot[$key] = $inventory[$key] }
+    return $snapshot
 }
 # The write itself, after the request, inputs and privileges are checked.
 function Invoke-UsbWrite {
@@ -459,7 +666,7 @@ sleep 30
         if (!$initialize) {
             $ntfsAfter = Get-NtfsSnapshot $dataMount
             $changed = @($ntfsBefore.Keys | Where-Object {
-                (ConvertTo-Json -InputObject $ntfsBefore[$_] -Compress) -cne (ConvertTo-Json -InputObject $ntfsAfter[$_] -Compress)
+                (ConvertTo-Json -InputObject $ntfsBefore[$_] -Depth 8 -Compress) -cne (ConvertTo-Json -InputObject $ntfsAfter[$_] -Depth 8 -Compress)
             })
             if ($changed.Count -gt 0) {
                 throw ('USB_NTFS_CHANGED: The NTFS data area changed during the boot ISO update (' + ($changed -join ', ') + ').')
@@ -514,7 +721,7 @@ sleep 30
             throw 'USB_NTFS_DIRTY: Newly formatted data volume is still dirty after repair.'
         }
     }
-    [IO.File]::WriteAllText($resultPath, ($finalResult | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($resultPath, ($finalResult | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
     Report-Progress 'verifyingFinal' 99
 }
 Assert-Inputs

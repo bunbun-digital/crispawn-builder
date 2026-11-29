@@ -56,6 +56,31 @@ impl Archive {
         Self::unpack(&raw)
     }
 
+    /// A LiveOS initramfs holding `files` as regular files, for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(files: &[(&str, &[u8])]) -> Self {
+        let entry = |name: &str, inode: u32, mode: u32, data: &[u8]| Entry {
+            name: name.into(),
+            fields: {
+                let mut fields = [0; 13];
+                fields[0] = inode;
+                fields[1] = mode;
+                fields[4] = 1;
+                fields
+            },
+            data: data.to_vec(),
+        };
+        let mut entries = vec![
+            entry("etc", 1, DIRECTORY | 0o755, b""),
+            entry("etc/perfect-backup", 2, DIRECTORY | 0o755, b""),
+            entry(MARKER, 3, REGULAR | 0o644, b"perfect-backup-liveos-v1\n"),
+        ];
+        for (inode, (name, data)) in (4..).zip(files) {
+            entries.push(entry(name, inode, REGULAR | 0o644, data));
+        }
+        Self { entries }
+    }
+
     pub(crate) fn get(&self, name: &str) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.name == name)
     }

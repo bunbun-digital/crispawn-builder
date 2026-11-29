@@ -1,5 +1,5 @@
 // Copyright (c) 2026 bunbun-digital and contributors. SPDX-License-Identifier: Apache-2.0
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -12,17 +12,20 @@ type Language = keyof typeof strings;
 type Step = 0 | 1 | 2 | 3 | 4;
 type UsbDisk = { diskNumber: number; friendlyName: string; uniqueId: string; diskPath: string; serialNumber: string;
   sizeBytes: number; driveLetter: string | null; layoutStamp: string; prepared: boolean; labelChanged: boolean;
-  crispawnData: boolean; eligible: boolean; issue: keyof typeof strings.ja.usbIssue | null };
+  crispawnData: boolean; untrustedBackups: number; markerWarnings: number; eligible: boolean;
+  issue: keyof typeof strings.ja.usbIssue | null };
 type InternalDisk = { diskNumber: number; friendlyName: string; sizeBytes: number; busType: string };
 type UsbPhase = keyof typeof strings.ja.usbProgress;
 type UsbProgress = { phase: UsbPhase; percent: number };
 type UsbWritten = { releaseVersion: string; removedEspSettings: string[] };
 type ReleaseSupport = { tag: string; releaseId: string | null; configVersions: number[]; capabilities: string[] };
 type LocalIso = { path: string; sha256: string; support: ReleaseSupport };
-type DataSummary = { volumeLabel: string; volumeBytes: number; freeBytes: number; backupCount: number; backupBytes: number };
+type BackupSet = { name: string; untrusted: boolean; markers: string[] };
+type DataSummary = { volumeLabel: string; volumeBytes: number; freeBytes: number; backupCount: number; backupBytes: number;
+  backupSets: BackupSet[]; untrustedBackupCount: number; markerWarnings: string[] };
 type UsbPlan = { mode: "update" | "initialize" | "reinitialize"; releaseVersion: string; localIso: boolean;
   diskName: string; diskNumber: number; sizeBytes: number; labelChanged: boolean; data: DataSummary | null;
-  dataError: string | null; confirmationText: string | null };
+  dataError: string | null; serialNumber: string };
 
 function gigabytes(bytes: number) { return `${(bytes / 1_000_000_000).toFixed(1)} GB`; }
 type RuntimeInput = {
@@ -77,7 +80,6 @@ function App() {
   const [localIsoError, setLocalIsoError] = useState("");
   const [localIsoChecking, setLocalIsoChecking] = useState(false);
   const [usbPlan, setUsbPlan] = useState<UsbPlan | null>(null);
-  const [confirmInput, setConfirmInput] = useState("");
   const t = strings[locale];
   // A local ISO decides the available settings while it is in use.
   const activeSupport = useLocalIso ? localIso?.support ?? null : releaseSupport;
@@ -236,7 +238,6 @@ function App() {
         const plan = await invoke<UsbPlan>("prepare_usb", { disk, reinitializeUsb, settings, pcMode,
           selectedDiskNumbers, localIso: localIsoChoice });
         setUsbProgress(null);
-        setConfirmInput("");
         setUsbPlan(plan);
         setStep(2);
       } else if (output === "iso") {
@@ -280,7 +281,7 @@ function App() {
       setUsbProgress({ phase: "awaitingConfirmation", percent: 16 });
       setStep(3);
       unlisten = await listen<UsbProgress>("usb-write-progress", event => setUsbProgress(event.payload));
-      const written = await invoke<UsbWritten>("write_usb", { confirmation: plan.confirmationText ? confirmInput : null });
+      const written = await invoke<UsbWritten>("write_usb");
       setUsbProgress({ phase: "complete", percent: 100 });
       setSourceIsoVersion(written.releaseVersion);
       setRemovedEspSettings(written.removedEspSettings);
@@ -512,7 +513,10 @@ function App() {
                         <small>{t.diskNumber} {disk.diskNumber} · {Math.round(disk.sizeBytes / 1_000_000_000)} GB · {disk.eligible
                           ? disk.prepared ? disk.labelChanged ? t.usbPreparedRenamed : t.usbPrepared
                           : disk.crispawnData ? t.usbHasCrispawnData : t.usbNeedsInitialization
-                          : t.usbIssue[disk.issue ?? "noIdentity"]}</small></span>
+                          : t.usbIssue[disk.issue ?? "noIdentity"]}</small>
+                        {(disk.untrustedBackups > 0 || disk.markerWarnings > 0) && <small className="untrusted-backups">
+                          {[disk.untrustedBackups > 0 && t.usbUntrustedBackups(disk.untrustedBackups),
+                            disk.markerWarnings > 0 && t.usbMarkerWarnings].filter(Boolean).join(" · ")}</small>}</span>
                       <span className="drive-badge">{disk.driveLetter ?? t.noDriveLetter}</span>
                       <input type="radio" name="usbDisk" value={usbKey(disk)} disabled={!disk.eligible} checked={usbDiskId === usbKey(disk)}
                         onChange={() => { setUsbDiskId(usbKey(disk)); setReinitializeUsb(false); }} />
@@ -597,40 +601,69 @@ function App() {
     {usbPlan && usbConfirmation(usbPlan)}
   </>;
 
-  // Called as a function, not a component, so the typed confirmation keeps its focus.
+  // Keys inside the confirmation: Escape and Enter cancel; Enter writes only on the
+  // write button itself, after the user moved the focus there. Tab stays in the dialog.
+  function confirmationKeys(event: KeyboardEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement;
+    if (event.key === "Escape" || (event.key === "Enter" && !target.matches("button.confirm-write"))) {
+      event.preventDefault();
+      void closeUsbPlan(false);
+    } else if (event.key === "Tab") {
+      const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button"));
+      const edge = event.shiftKey ? buttons[0] : buttons[buttons.length - 1];
+      if (buttons.length > 0 && (target === edge || !buttons.includes(target as HTMLButtonElement))) {
+        event.preventDefault();
+        (event.shiftKey ? buttons[buttons.length - 1] : buttons[0]).focus();
+      }
+    }
+  }
+
+  // Two choices only: the default (focus, Enter, Escape) is always Cancel.
   function usbConfirmation(plan: UsbPlan) {
     const erasing = plan.mode !== "update";
     const title = plan.mode === "update" ? t.confirmUpdateTitle
       : plan.mode === "reinitialize" ? t.confirmReinitializeTitle : t.confirmInitializeTitle;
     const body = plan.mode === "update" ? t.confirmUpdateBody
       : plan.mode === "reinitialize" ? t.confirmReinitializeBody : t.confirmInitializeBody;
-    const ready = !plan.confirmationText || confirmInput.trim() === plan.confirmationText;
     return <div className="confirm-backdrop">
-      <div className={`confirm-dialog${erasing ? " erasing" : ""}`} role="dialog" aria-modal="true" aria-labelledby="usb-confirm-title">
+      <div className={`confirm-dialog${erasing ? " erasing" : ""}`} role={erasing ? "alertdialog" : "dialog"}
+        aria-modal="true" aria-labelledby="usb-confirm-title" aria-describedby="usb-confirm-body" onKeyDown={confirmationKeys}>
         <h2 id="usb-confirm-title">{title}</h2>
-        <p>{body}</p>
+        <p id="usb-confirm-body">{body}</p>
+        {erasing && <p className="erase-warning" role="alert">{t.confirmEraseAll}</p>}
         <dl className="confirm-facts">
           <dt>{t.confirmDisk}</dt>
           <dd>{plan.diskName} · {t.diskNumber} {plan.diskNumber} · {Math.round(plan.sizeBytes / 1_000_000_000)} GB</dd>
+          <dt>{t.confirmSerial}</dt>
+          <dd>{plan.serialNumber.trim() || t.serialUnknown}</dd>
           <dt>{t.confirmIso}</dt>
           <dd>{plan.releaseVersion}{plan.localIso ? ` (${t.localIsoLabel})` : ""}</dd>
           {plan.data && <>
             <dt>{erasing ? t.confirmBackupsErased : t.confirmBackupsKept}</dt>
             <dd>{t.backupCount(plan.data.backupCount)} · {gigabytes(plan.data.backupBytes)}</dd>
+            <dt>{t.confirmUntrustedBackups}</dt>
+            <dd className={plan.data.untrustedBackupCount > 0 ? "untrusted-backups" : undefined}>
+              {t.backupCount(plan.data.untrustedBackupCount)}</dd>
             {erasing ? <><dt>{t.confirmUsed}</dt>
               <dd>{gigabytes(plan.data.volumeBytes - plan.data.freeBytes)} / {gigabytes(plan.data.volumeBytes)}</dd></>
               : <><dt>{t.confirmFree}</dt>
               <dd>{gigabytes(plan.data.freeBytes)} / {gigabytes(plan.data.volumeBytes)}</dd></>}
           </>}
         </dl>
+        {plan.data && plan.data.untrustedBackupCount > 0 && <div className="untrusted-list">
+          <p>{erasing ? t.confirmUntrustedErased : t.confirmUntrustedKept}</p>
+          <ul>{plan.data.backupSets.filter(set => set.untrusted).map(set =>
+            <li key={set.name}><code>{set.name}</code> <strong>{t.untrustedBackupSuffix}</strong></li>)}</ul>
+        </div>}
+        {plan.data && plan.data.markerWarnings.length > 0 && <div className="untrusted-list">
+          <p>{t.confirmMarkerWarnings}</p>
+          <ul>{plan.data.markerWarnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
+        </div>}
         {plan.dataError && <p className="setting-note">{t.confirmDataUnreadable} {plan.dataError}</p>}
         {plan.mode === "update" && plan.labelChanged && <p className="setting-note">{t.confirmLabelChanged}</p>}
-        {plan.confirmationText && <label className="confirm-type">{t.confirmTypeSize(plan.confirmationText)}
-          <input type="text" inputMode="numeric" autoFocus value={confirmInput}
-            onChange={event => setConfirmInput(event.target.value)} /></label>}
         <div className="confirm-actions">
-          <button type="button" onClick={() => void closeUsbPlan(false)}>{t.cancel}</button>
-          <button type="button" className={erasing ? "danger" : "primary"} disabled={!ready}
+          <button type="button" className="confirm-cancel" autoFocus onClick={() => void closeUsbPlan(false)}>{t.cancel}</button>
+          <button type="button" className={`confirm-write ${erasing ? "danger" : "primary"}`}
             onClick={() => void closeUsbPlan(true)}>{erasing ? t.confirmEraseButton : t.confirmUpdateButton}</button>
         </div>
       </div>

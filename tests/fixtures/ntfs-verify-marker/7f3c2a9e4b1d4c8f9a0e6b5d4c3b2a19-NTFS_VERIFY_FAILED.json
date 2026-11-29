@@ -1,0 +1,1 @@
+{"archives":["crispawn/backups/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-00"],"created_unix_ms":"1795800000000","failures":["crispawn/logs/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-complete-52efa18f/events-000000.jsonl: last 4 KiB differ (zero tail?)"],"files_checked":41,"kind":"crispawn.ntfs_verify_failed","schema_version":1,"session_id":"7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19"}

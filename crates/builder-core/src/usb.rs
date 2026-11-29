@@ -24,6 +24,11 @@ $ErrorActionPreference = 'Stop'
 $MsrType = '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
 $EspType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
 $DataType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'
+# Standard output uses the console code page; escape the rest so the JSON stays ASCII.
+# Names and localized error messages can hold any character.
+function ConvertTo-AsciiJson([Parameter(ValueFromPipeline)][string]$json) {
+    process { [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }) }
+}
 function Get-LayoutStamp($disk, $parts) {
     return [string]$disk.PartitionStyle + '|' + (($parts | ForEach-Object {
         [string]$_.PartitionNumber + ':' + [string]$_.Offset + ':' + [string]$_.Size + ':' + [string]$_.GptType + ':' + [string]$_.MbrType
@@ -85,6 +90,43 @@ function Get-CrispawnDiskState($disk, $parts) {
 }
 "#;
 
+/// The writer's backup inventory section: backup sets, CRISPAWN's untrusted-backup
+/// markers, and the listing an ISO-only update keeps. Reused here so the USB list, the
+/// confirmation and the writer judge markers alike.
+fn inventory_section() -> &'static str {
+    const BEGIN: &str = "# BEGIN backup-inventory";
+    const END: &str = "# END backup-inventory";
+    let start = HELPER.find(BEGIN).expect("writer backup inventory section");
+    let end = HELPER[start..]
+        .find(END)
+        .expect("writer backup inventory section end")
+        + start;
+    &HELPER[start..end + END.len()]
+}
+
+fn inspect_script(body: &str) -> String {
+    format!("{INSPECT}\n{}\n{body}", inventory_section())
+}
+
+/// Converts the inventory of a CRISPAWN volume to `DataSummary` JSON.
+const SUMMARY: &str = r#"
+function ConvertTo-DataSummaryJson($volume) {
+    $inventory = Get-BackupInventory ([string]$volume.Path)
+    return [pscustomobject]@{
+        volumeLabel = [string]$volume.FileSystemLabel
+        volumeBytes = [UInt64]$volume.Size
+        freeBytes = [UInt64]$volume.SizeRemaining
+        backupCount = [UInt64]$inventory.backup_count
+        backupBytes = [UInt64]$inventory.backup_bytes
+        backupSets = @($inventory.backup_sets | ForEach-Object {
+            [pscustomobject]@{ name = [string]$_.name; untrusted = [bool]$_.untrusted; markers = @($_.markers) }
+        })
+        untrustedBackupCount = [UInt64]$inventory.untrusted_backup_count
+        markerWarnings = @($inventory.marker_warnings)
+    } | ConvertTo-Json -Depth 5 -Compress | ConvertTo-AsciiJson
+}
+"#;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedUsbDisk {
@@ -113,6 +155,12 @@ pub struct UsbDisk {
     /// Some NTFS volume on this disk carries a CRISPAWN label or data directory.
     /// Erasing such a disk needs explicit reinitialization.
     pub crispawn_data: bool,
+    /// Backup sets named by a CRISPAWN untrusted-backup marker (readback mismatch).
+    #[serde(default)]
+    pub untrusted_backups: u64,
+    /// Markers that could not be read; their sets are counted as untrusted.
+    #[serde(default)]
+    pub marker_warnings: u64,
     pub eligible: bool,
     pub issue: Option<String>,
 }
@@ -126,6 +174,21 @@ pub struct DataSummary {
     pub free_bytes: u64,
     pub backup_count: u64,
     pub backup_bytes: u64,
+    pub backup_sets: Vec<BackupSet>,
+    /// Sets named by a marker in crispawn\untrusted\: CRISPAWN's readback after an RO
+    /// remount did not match what it wrote, so their data must not be relied on.
+    pub untrusted_backup_count: u64,
+    /// One entry per marker that could not be read or is inconsistent.
+    pub marker_warnings: Vec<String>,
+}
+
+/// One entry of crispawn\backups\ and the untrusted-backup markers that name it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSet {
+    pub name: String,
+    pub untrusted: bool,
+    pub markers: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -178,8 +241,7 @@ pub fn list_usb() -> Result<Vec<UsbDisk>, String> {
     }
     // Read-only inventory. BusType USB includes USB HDDs and SSDs as well as flash media.
     // The elevated helper rechecks identity, layout and safety state before mutation.
-    let script = format!(
-        "{INSPECT}{}",
+    let script = inspect_script(
         r#"
 $items = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
     $disk = $_
@@ -193,6 +255,15 @@ $items = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
     elseif ($disk.Size -lt 536870912) { $issue = 'tooSmall' }
     elseif (!$disk.Path -and !$disk.UniqueId -and !$disk.SerialNumber) { $issue = 'noIdentity' }
     elseif ($state.undetermined) { $issue = 'undetermined' }
+    $untrustedBackups = 0
+    $markerWarnings = 0
+    if ($state.volume -and $state.volume.Path) {
+        try {
+            $trust = Get-BackupTrust ([string]$state.volume.Path)
+            $untrustedBackups = [int]$trust.untrusted_backup_count
+            $markerWarnings = @($trust.marker_warnings).Count
+        } catch { $markerWarnings = 1 }
+    }
     [pscustomobject]@{
         diskNumber = [int]$disk.Number; friendlyName = [string]$disk.FriendlyName
         uniqueId = [string]$disk.UniqueId; diskPath = [string]$disk.Path
@@ -200,10 +271,11 @@ $items = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object {
         driveLetter = if ($letters.Count) { $letters -join ', ' } else { $null }
         layoutStamp = (Get-LayoutStamp $disk $parts); prepared = [bool]$state.prepared
         labelChanged = [bool]$state.labelChanged; crispawnData = [bool]$state.crispawnData
+        untrustedBackups = $untrustedBackups; markerWarnings = $markerWarnings
         eligible = !$issue; issue = $issue
     }
-}); ConvertTo-Json -InputObject $items -Compress
-"#
+}); ConvertTo-Json -InputObject $items -Compress | ConvertTo-AsciiJson
+"#,
     );
     let result = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -230,8 +302,8 @@ pub fn data_summary(disk: &UsbDisk) -> Result<DataSummary, String> {
         "layout": disk.layout_stamp,
     }))
     .map_err(|e| e.to_string())?;
-    let script = format!(
-        "{INSPECT}$target = '{}' | ConvertFrom-Json\n{}",
+    let body = format!(
+        "$target = '{}' | ConvertFrom-Json\n{SUMMARY}{}",
         identity.replace('\'', "''"),
         r#"
 $disk = Get-Disk -Number ([int]$target.number)
@@ -241,35 +313,10 @@ if ([string]$disk.UniqueId -cne [string]$target.unique_id -or (Get-LayoutStamp $
 }
 $state = Get-CrispawnDiskState $disk $parts
 if ($state.undetermined -or !$state.volume) { throw 'The CRISPAWN data volume could not be read.' }
-$root = [string]$state.volume.Path
-$backups = $null
-foreach ($name in @('crispawn','perfect-backup')) {
-    $candidate = [IO.Path]::Combine($root, $name, 'backups')
-    if ([IO.Directory]::Exists($candidate)) { $backups = $candidate; break }
-}
-[UInt64]$count = 0
-[UInt64]$bytes = 0
-if ($backups) {
-    $count = @([IO.Directory]::GetFileSystemEntries($backups)).Count
-    $pending = [Collections.Generic.Stack[string]]::new()
-    $pending.Push($backups)
-    while ($pending.Count -gt 0) {
-        foreach ($item in ([IO.DirectoryInfo]::new($pending.Pop())).GetFileSystemInfos()) {
-            if ($item -is [IO.DirectoryInfo]) {
-                if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $pending.Push($item.FullName) }
-            } else { $bytes += [UInt64]$item.Length }
-        }
-    }
-}
-[pscustomobject]@{
-    volumeLabel = [string]$state.volume.FileSystemLabel
-    volumeBytes = [UInt64]$state.volume.Size
-    freeBytes = [UInt64]$state.volume.SizeRemaining
-    backupCount = $count
-    backupBytes = $bytes
-} | ConvertTo-Json -Compress
+ConvertTo-DataSummaryJson $state.volume
 "#
     );
+    let script = inspect_script(&body);
     let result = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
@@ -609,10 +656,42 @@ fn check_ntfs_preservation(result: &Value, preserving: bool) -> Result<(), Strin
             serial.len() == 16 && serial.bytes().all(|b| b.is_ascii_hexdigit())
         })
         || backups.is_none_or(|list| Some(list.len() as u64) != record["backup_count"].as_u64())
+        || !backup_sets_match(record)
     {
         return Err("USB result does not confirm that the NTFS data area was preserved".into());
     }
     Ok(())
+}
+
+/// The inventory lists each backup once, in order, with its untrusted-backup markers:
+/// an untrusted set names at least one marker and a trusted set names none.
+fn backup_sets_match(record: &Value) -> bool {
+    let (Some(backups), Some(sets)) = (
+        record["backups"].as_array(),
+        record["backup_sets"].as_array(),
+    ) else {
+        return false;
+    };
+    let mut untrusted = 0u64;
+    let consistent = backups.len() == sets.len()
+        && backups.iter().zip(sets).all(|(name, set)| {
+            let markers = set["markers"].as_array();
+            let flagged = set["untrusted"].as_bool();
+            if flagged == Some(true) {
+                untrusted += 1;
+            }
+            name.is_string()
+                && set["name"] == *name
+                && markers.is_some_and(|list| list.iter().all(Value::is_string))
+                && flagged.is_some_and(|flag| flag == markers.is_some_and(|list| !list.is_empty()))
+        });
+    consistent
+        && record["untrusted_backup_count"].as_u64() == Some(untrusted)
+        && record["untrusted_markers"].is_array()
+        && record["marker_warnings"].is_array()
+        && record["untrusted_listing_sha256"]
+            .as_str()
+            .is_some_and(|digest| digest.len() == 64)
 }
 
 fn read_progress(path: &Path) -> Option<UsbProgress> {
@@ -715,9 +794,421 @@ mod tests {
                 "partition_bytes": 3000000000000u64,
                 "volume_serial": "1122334455667788",
                 "backups": ["2026-11-01-pc1", "2026-11-20-pc2"],
-                "backup_count": 2
+                "backup_count": 2,
+                "backup_sets": [
+                    {"name": "2026-11-01-pc1", "untrusted": false, "markers": []},
+                    {"name": "2026-11-20-pc2", "untrusted": true, "markers": ["s2-NTFS_VERIFY_FAILED.json"]}
+                ],
+                "untrusted_backup_count": 1,
+                "untrusted_markers": [{"file": "s2-NTFS_VERIFY_FAILED.json"}],
+                "marker_warnings": [],
+                "untrusted_listing_sha256": "0".repeat(64)
             }
         })
+    }
+
+    #[test]
+    fn iso_update_requires_a_consistent_untrusted_inventory() {
+        let broken: [fn(&mut Value); 5] = [
+            |value| value["untrusted_backup_count"] = json!(0),
+            |value| value["backup_sets"][1]["markers"] = json!([]),
+            |value| value["backup_sets"][0]["markers"] = json!(["s2-NTFS_VERIFY_FAILED.json"]),
+            |value| value["backup_sets"][1]["name"] = json!("other"),
+            |value| {
+                value.as_object_mut().unwrap().remove("backup_sets");
+            },
+        ];
+        for change in broken {
+            let mut result = preserved_result();
+            change(&mut result["ntfs_preservation"]);
+            assert!(check_ntfs_preservation(&result, true).is_err());
+        }
+    }
+
+    /// Runs the summary the confirmation uses on mock media: a folder standing in for the
+    /// NTFS volume root, with backup sets and CRISPAWN untrusted-backup markers.
+    #[cfg(windows)]
+    fn summarize_fixture(root: &Path) -> DataSummary {
+        let volume = serde_json::to_string(&json!({
+            "Path": root.display().to_string(), "FileSystemLabel": "CRISPAWN", "Size": 1000, "SizeRemaining": 400
+        }))
+        .unwrap();
+        let script = inspect_script(&format!(
+            "{SUMMARY}\nConvertTo-DataSummaryJson ('{}' | ConvertFrom-Json)",
+            volume.replace('\'', "''")
+        ));
+        let output = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// The marker the CRISPAWN engine's own serializer writes (contract schema 1), copied
+    /// byte for byte from the ntfs3-vdl-marker-contract research folder.
+    const ENGINE_MARKER: &[u8] = include_bytes!(
+        "../../../tests/fixtures/ntfs-verify-marker/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-NTFS_VERIFY_FAILED.json"
+    );
+    const ENGINE_SESSION: &str = "7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19";
+    /// A marker from a real QEMU guest backup session with an injected truncated archive
+    /// part (inject_ntfs_verify_fault=truncate_archive_part), read back and copied off the
+    /// volume with ntfscat; also from the research folder, byte for byte.
+    const GUEST_MARKER: &[u8] = include_bytes!(
+        "../../../tests/fixtures/ntfs-verify-marker/2dc40ae62ad646f0a23a1a0efdc1f43f-NTFS_VERIFY_FAILED.json"
+    );
+    const GUEST_SESSION: &str = "2dc40ae62ad646f0a23a1a0efdc1f43f";
+
+    /// Mock media: a folder standing in for the NTFS volume root, with backup sets.
+    fn mock_media(sets: &[&str]) -> tempfile::TempDir {
+        let media = tempfile::tempdir().unwrap();
+        let backups = media.path().join("crispawn").join("backups");
+        for set in sets {
+            let data = backups.join(set).join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("data-000000.pbk"), b"part").unwrap();
+        }
+        fs::create_dir_all(media.path().join("crispawn").join("untrusted")).unwrap();
+        media
+    }
+
+    fn write_marker(media: &Path, session: &str, contents: &[u8]) {
+        let name = format!("{session}-NTFS_VERIFY_FAILED.json");
+        fs::write(
+            media.join("crispawn").join("untrusted").join(name),
+            contents,
+        )
+        .unwrap();
+    }
+
+    /// A schema 1 marker in the contract's form, with one field changed by `edit`.
+    fn contract_marker(session: &str, archives: &[&str], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut marker = json!({
+            "archives": archives,
+            "created_unix_ms": "1795800000000",
+            "failures": ["crispawn/logs/x/events-000000.jsonl: last 4 KiB differ (zero tail?)"],
+            "files_checked": 3,
+            "kind": "crispawn.ntfs_verify_failed",
+            "schema_version": 1,
+            "session_id": session,
+        });
+        edit(&mut marker);
+        let mut bytes = serde_json::to_vec(&marker).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn untrusted_sets(summary: &DataSummary) -> Vec<(&str, Vec<&str>)> {
+        summary
+            .backup_sets
+            .iter()
+            .filter(|set| set.untrusted)
+            .map(|set| {
+                (
+                    set.name.as_str(),
+                    set.markers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn marker_fixtures_are_the_published_copies() {
+        use sha2::{Digest, Sha256};
+        let digest = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        assert_eq!(
+            digest(ENGINE_MARKER),
+            "7d602e35e50702f0f930d0fc77f85a8a7dca49d931808ec55f1483ea39b221c9"
+        );
+        assert_eq!(
+            digest(GUEST_MARKER),
+            "e05fa435b13b242b499e6fe8f32404bfe073a2832adfb5a974c20a546d1f2829"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guest_marker_flags_only_its_archive() {
+        let archive = format!("{GUEST_SESSION}-00");
+        let unrelated = "0123456789abcdef0123456789abcdef-00";
+        let media = mock_media(&[&archive, unrelated]);
+        write_marker(media.path(), GUEST_SESSION, GUEST_MARKER);
+        let summary = summarize_fixture(media.path());
+        let marker = format!("{GUEST_SESSION}-NTFS_VERIFY_FAILED.json");
+        assert_eq!(
+            untrusted_sets(&summary),
+            [(archive.as_str(), vec![marker.as_str()])]
+        );
+        assert_eq!(summary.backup_count, 2);
+        assert_eq!(summary.untrusted_backup_count, 1);
+        assert!(
+            summary.marker_warnings.is_empty(),
+            "{:?}",
+            summary.marker_warnings
+        );
+    }
+
+    /// Markers are always in crispawn\untrusted, also when the backups are still in a
+    /// legacy perfect-backup\backups tree.
+    #[cfg(windows)]
+    #[test]
+    fn markers_beside_a_legacy_tree_are_read_from_crispawn_untrusted() {
+        let media = tempfile::tempdir().unwrap();
+        let backups = media.path().join("perfect-backup").join("backups");
+        for set in [
+            format!("{GUEST_SESSION}-00"),
+            "0123456789abcdef0123456789abcdef-00".into(),
+        ] {
+            fs::create_dir_all(backups.join(set)).unwrap();
+        }
+        fs::create_dir_all(media.path().join("crispawn").join("untrusted")).unwrap();
+        write_marker(media.path(), GUEST_SESSION, GUEST_MARKER);
+        let summary = summarize_fixture(media.path());
+        let flagged: Vec<_> = untrusted_sets(&summary)
+            .into_iter()
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        assert_eq!(flagged, [format!("{GUEST_SESSION}-00")]);
+        assert_eq!(summary.backup_count, 2);
+    }
+
+    fn sorted(names: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn engine_marker_flags_exactly_its_session_folders() {
+        // Disk indexes of two or more digits, and a folder whose case a user renamed.
+        let flagged = [
+            format!("{ENGINE_SESSION}-00"),
+            format!("{ENGINE_SESSION}-01"),
+            format!("{ENGINE_SESSION}-001"),
+            format!("{ENGINE_SESSION}-100"),
+            format!("{}-02", ENGINE_SESSION.to_ascii_uppercase()),
+        ];
+        let trusted = [
+            "0123456789abcdef0123456789abcdef-00".to_owned(),
+            format!("{ENGINE_SESSION}-00-copy"),
+            format!("{ENGINE_SESSION}-1"),
+            format!("{ENGINE_SESSION}-"),
+            format!("x{ENGINE_SESSION}-00"),
+        ];
+        let sets: Vec<&str> = flagged.iter().chain(&trusted).map(String::as_str).collect();
+        let media = mock_media(&sets);
+        write_marker(media.path(), ENGINE_SESSION, ENGINE_MARKER);
+        let summary = summarize_fixture(media.path());
+        let marker = format!("{ENGINE_SESSION}-NTFS_VERIFY_FAILED.json");
+        let untrusted = untrusted_sets(&summary);
+        assert!(
+            untrusted
+                .iter()
+                .all(|(_, markers)| *markers == [marker.as_str()])
+        );
+        assert_eq!(
+            sorted(untrusted.iter().map(|(name, _)| name.to_string())),
+            sorted(flagged.iter().cloned())
+        );
+        assert_eq!(summary.backup_count, 10);
+        assert_eq!(summary.untrusted_backup_count, 5);
+        assert!(
+            summary.marker_warnings.is_empty(),
+            "{:?}",
+            summary.marker_warnings
+        );
+        // Reading never changes the marker.
+        assert_eq!(
+            fs::read(
+                media
+                    .path()
+                    .join("crispawn")
+                    .join("untrusted")
+                    .join(&marker)
+            )
+            .unwrap(),
+            ENGINE_MARKER
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contract_matching_rules() {
+        let restored = "0123456789abcdef0123456789abcdef";
+        let writer = "aaaabbbbccccddddeeeeffff00001111";
+        let listed = "abcdef0123456789abcdef0123456789";
+        let loose_writer = "44445555666677778888999900001111";
+        let loose = "22223333444455556666777788889999";
+        let broken = "99990000aaaabbbbccccddddeeeeffff";
+        let other_kind = "3333444455556666777788889999aaaa";
+        let trusted = "fedcba9876543210fedcba9876543210";
+        let renamed_marker = "5555666677778888999900001111aaaa";
+        let mut sets: Vec<String> = [restored, loose, broken, other_kind, trusted, renamed_marker]
+            .iter()
+            .flat_map(|session| [format!("{session}-00"), format!("{session}-01")])
+            .collect();
+        // The listed folder was renamed to uppercase on Windows; its sibling keeps its case.
+        let renamed = format!("{}-01", listed.to_ascii_uppercase());
+        sets.extend([
+            format!("{listed}-00"),
+            renamed.clone(),
+            format!("{loose}-02"),
+        ]);
+        let media = mock_media(&sets.iter().map(String::as_str).collect::<Vec<_>>());
+        // A restore-style marker (empty archives) whose session id is a backup set's id:
+        // the session_id rule flags that set.
+        write_marker(
+            media.path(),
+            restored,
+            &contract_marker(restored, &[], |_| {}),
+        );
+        // A marker naming only another session's archive folder flags exactly that folder,
+        // compared without ASCII case.
+        let archive = format!("crispawn/backups/{listed}-01");
+        write_marker(
+            media.path(),
+            writer,
+            &contract_marker(writer, &[&archive], |_| {}),
+        );
+        // Entries with another prefix (another backup_directory, a bare folder name, or
+        // "backups/<folder>") still flag a folder of that name, with a warning.
+        let custom = format!("data/crispawn-backups/{loose}-00");
+        let bare = format!("{loose}-01");
+        let partial = format!("backups/{loose}-02");
+        write_marker(
+            media.path(),
+            loose_writer,
+            &contract_marker(loose_writer, &[&custom, &bare, &partial], |_| {}),
+        );
+        // An unparseable marker still makes its file-name session untrusted.
+        write_marker(
+            media.path(),
+            broken,
+            br#"{"schema_version":1,"session_id":"#,
+        );
+        // A wrong kind or schema_version is a warning, and the marker still counts.
+        write_marker(
+            media.path(),
+            other_kind,
+            &contract_marker(other_kind, &[], |marker| {
+                marker["kind"] = json!("crispawn.other");
+                marker["schema_version"] = json!(2);
+            }),
+        );
+        // A marker file whose name was renamed in case is still read.
+        fs::write(
+            media
+                .path()
+                .join("crispawn")
+                .join("untrusted")
+                .join(format!(
+                    "{}-ntfs_verify_failed.JSON",
+                    renamed_marker.to_ascii_uppercase()
+                )),
+            contract_marker(renamed_marker, &[], |_| {}),
+        )
+        .unwrap();
+        // Other files in the folder are ignored.
+        fs::write(
+            media
+                .path()
+                .join("crispawn")
+                .join("untrusted")
+                .join(format!("{trusted}.json")),
+            b"{}",
+        )
+        .unwrap();
+        let summary = summarize_fixture(media.path());
+        let flagged = sorted(
+            untrusted_sets(&summary)
+                .into_iter()
+                .map(|(name, _)| name.to_owned()),
+        );
+        assert_eq!(
+            flagged,
+            sorted([
+                format!("{restored}-00"),
+                format!("{restored}-01"),
+                renamed,
+                format!("{loose}-00"),
+                format!("{loose}-01"),
+                format!("{loose}-02"),
+                format!("{other_kind}-00"),
+                format!("{other_kind}-01"),
+                format!("{broken}-00"),
+                format!("{broken}-01"),
+                format!("{renamed_marker}-00"),
+                format!("{renamed_marker}-01"),
+            ])
+        );
+        assert_eq!(summary.untrusted_backup_count, 12);
+        let warnings = &summary.marker_warnings;
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        let warned = |marker: &str, text: &str| {
+            warnings.iter().any(|warning| {
+                warning.starts_with(&format!("{marker}-NTFS_VERIFY_FAILED.json: "))
+                    && warning.contains(text)
+            })
+        };
+        assert!(warned(
+            other_kind,
+            "kind is not crispawn.ntfs_verify_failed"
+        ));
+        assert!(warned(other_kind, "schema_version is not 1"));
+        assert!(warned(broken, "it could not be read"));
+        for entry in [&custom, &bare, &partial] {
+            assert!(
+                warned(
+                    loose_writer,
+                    &format!("archives entry {entry} does not start with crispawn/backups/")
+                ),
+                "{entry}: {warnings:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn data_summary_without_markers_trusts_every_set() {
+        let media = tempfile::tempdir().unwrap();
+        fs::create_dir_all(
+            media
+                .path()
+                .join("crispawn")
+                .join("backups")
+                .join("2026-11-01-pc1"),
+        )
+        .unwrap();
+        let summary = summarize_fixture(media.path());
+        assert_eq!(summary.backup_count, 1);
+        assert_eq!(summary.untrusted_backup_count, 0);
+        assert!(summary.marker_warnings.is_empty());
+        assert_eq!(
+            summary.backup_sets,
+            [BackupSet {
+                name: "2026-11-01-pc1".into(),
+                untrusted: false,
+                markers: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn inspect_script_reuses_the_writer_inventory() {
+        let script = inspect_script("");
+        assert!(script.contains("function Get-BackupInventory"));
+        assert!(script.contains("-NTFS_VERIFY_FAILED.json"));
+        assert!(script.trim_end().ends_with("# END backup-inventory"));
     }
 
     #[test]
