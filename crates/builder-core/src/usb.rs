@@ -31,6 +31,36 @@ fn grub_template(capabilities: &[String]) -> Option<&'static str> {
         .then_some(GRUB_FALLBACK_TEMPLATE)
 }
 
+/// The warning a boot ISO update records when the data volume was already marked dirty.
+pub const NTFS_DIRTY_WARNING: &str = "USB_NTFS_DIRTY_CONTINUED";
+
+/// A finished USB write.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UsbInstalled {
+    /// ESP settings files the writer removed because they would override the ISO settings.
+    pub removed_esp_settings: Vec<String>,
+    /// The boot ISO update found the data volume marked dirty, wrote only the ESP and left
+    /// the mark for CRISPAWN's startup check.
+    pub ntfs_dirty: bool,
+}
+
+/// A dirty data volume is accepted only for a boot ISO update, with its warning; otherwise
+/// result.json must report a clean volume before and after the write.
+fn check_ntfs_dirty(result: &Value, preserving: bool) -> Result<bool, String> {
+    let warnings = result["warnings"]
+        .as_array()
+        .ok_or("USB result verification failed")?;
+    match (&result["ntfs_dirty"], &result["ntfs_dirty_after"]) {
+        (Value::Bool(false), Value::Bool(false)) if warnings.is_empty() => Ok(false),
+        (Value::Bool(true), Value::Bool(_))
+            if preserving && warnings.as_slice() == [json!(NTFS_DIRTY_WARNING)] =>
+        {
+            Ok(true)
+        }
+        _ => Err("USB result verification failed".into()),
+    }
+}
+
 /// result.json must report the layout that was requested, and for the fallback layout the
 /// marker named after this disk's NTFS serial.
 fn check_grub_layout(result: &Value, fallback: bool) -> Result<(), String> {
@@ -530,7 +560,7 @@ pub fn install_prepared_with_progress(
 /// Install an ISO whose runtime settings are already embedded in its initramfs.
 /// The LiveOS settings come only from the ISO: the writer removes an ESP
 /// settings file that would otherwise override them, and this returns the
-/// names it removed.
+/// names it removed and whether the data volume was left marked dirty.
 pub fn install_selected(
     iso: &Path,
     efi_dir: &Path,
@@ -539,7 +569,7 @@ pub fn install_selected(
     reinitialize: bool,
     report_dir: &Path,
     on_progress: impl FnMut(UsbProgress),
-) -> Result<Vec<String>, String> {
+) -> Result<UsbInstalled, String> {
     if !disk.eligible
         || (disk.disk_path.is_empty() && disk.unique_id.is_empty() && disk.serial_number.is_empty())
     {
@@ -622,7 +652,7 @@ fn install_media(
     selected: Option<&UsbDisk>,
     reinitialize: bool,
     mut on_progress: impl FnMut(UsbProgress),
-) -> Result<Vec<String>, String> {
+) -> Result<UsbInstalled, String> {
     if !cfg!(windows) {
         return Err("USB installation requires Windows".into());
     }
@@ -740,7 +770,7 @@ fn install_media(
     }
     if preflight {
         println!("USB preflight passed: {}", report_dir.display());
-        return Ok(Vec::new());
+        return Ok(UsbInstalled::default());
     }
     let result = report_dir.join("result.json");
     let value: Value = serde_json::from_slice(&fs::read(&result).map_err(|e| e.to_string())?)
@@ -758,6 +788,13 @@ fn install_media(
     let preserving = request["initialize"] != true;
     check_ntfs_preservation(&value, preserving)?;
     check_grub_layout(&value, fallback)?;
+    let ntfs_dirty = check_ntfs_dirty(&value, preserving)?;
+    if ntfs_dirty {
+        println!(
+            "Warning ({NTFS_DIRTY_WARNING}): the backup volume was not safely removed last time. Only the boot partition was written; CRISPAWN checks the volume at startup. dirty after the write: {}",
+            value["ntfs_dirty_after"]
+        );
+    }
     let removed = removed_esp_settings(&value)?;
     if !removed.is_empty() {
         println!(
@@ -766,7 +803,10 @@ fn install_media(
         );
     }
     println!("USB installed and read back: {}", result.display());
-    Ok(removed)
+    Ok(UsbInstalled {
+        removed_esp_settings: removed,
+        ntfs_dirty,
+    })
 }
 
 /// ESP settings files the writer removed, as reported in result.json.
@@ -1120,6 +1160,42 @@ mod tests {
         let mut declared = others.clone();
         declared.push(GRUB_FALLBACK_CAPABILITY.to_owned());
         assert_eq!(grub_template(&declared), Some(GRUB_FALLBACK_TEMPLATE));
+    }
+
+    #[test]
+    fn iso_only_update_on_a_dirty_volume_proceeds_with_the_warning() {
+        let clean = json!({"ntfs_dirty": false, "ntfs_dirty_after": false, "warnings": []});
+        let dirty =
+            json!({"ntfs_dirty": true, "ntfs_dirty_after": true, "warnings": [NTFS_DIRTY_WARNING]});
+        assert_eq!(check_ntfs_dirty(&clean, true), Ok(false));
+        assert_eq!(check_ntfs_dirty(&clean, false), Ok(false));
+        assert_eq!(check_ntfs_dirty(&dirty, true), Ok(true));
+        let mut cleared = dirty.clone();
+        cleared["ntfs_dirty_after"] = json!(false);
+        assert_eq!(check_ntfs_dirty(&cleared, true), Ok(true));
+        // An erase never reports a dirty volume, and the warning must match the state.
+        assert!(check_ntfs_dirty(&dirty, false).is_err());
+        for (key, value) in [
+            ("warnings", json!([])),
+            ("warnings", Value::Null),
+            ("warnings", json!(NTFS_DIRTY_WARNING)),
+            ("warnings", json!([NTFS_DIRTY_WARNING, "OTHER"])),
+            ("ntfs_dirty", Value::Null),
+            ("ntfs_dirty_after", Value::Null),
+        ] {
+            let mut broken = dirty.clone();
+            broken[key] = value;
+            assert!(check_ntfs_dirty(&broken, true).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("warnings", json!([NTFS_DIRTY_WARNING])),
+            ("ntfs_dirty_after", json!(true)),
+            ("ntfs_dirty", Value::Null),
+        ] {
+            let mut broken = clean.clone();
+            broken[key] = value;
+            assert!(check_ntfs_dirty(&broken, true).is_err(), "{key}");
+        }
     }
 
     #[test]

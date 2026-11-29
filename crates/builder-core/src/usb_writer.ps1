@@ -618,9 +618,11 @@ function Get-NtfsSnapshot([string]$dataMount) {
 function Invoke-UsbWrite {
     $reportDir = [IO.Path]::GetFullPath([string]$request.report_dir)
     if (!(Test-Path -LiteralPath $reportDir -PathType Container)) { throw 'Report directory changed.' }
-    if (!$initialize -and (Get-DataVolumeDirty)) {
-        throw 'USB_NTFS_DIRTY: The existing backup volume needs repair or explicit reinitialization before writing.'
-    }
+    # A boot ISO update writes only the ESP, so a data volume that Windows marked dirty is left
+    # as it is: CRISPAWN checks it at startup. The update continues with a warning unless it
+    # would have to change the data volume (directory migration or label); that waits for a repair.
+    # An erase formats the data volume, so its earlier state does not matter.
+    $dirtyBefore = if ($initialize) { $false } else { [bool](Get-DataVolumeDirty) }
     Report-Progress 'preparing' 20
     $resultPath = Join-Path $reportDir 'result.json'
     if (Test-Path -LiteralPath $resultPath) { throw 'USB result already exists.' }
@@ -664,6 +666,15 @@ function Invoke-UsbWrite {
             throw 'Both legacy and CRISPAWN data directories exist; refusing to merge them.'
         }
         $previousLabel = [string](Get-VolumeWithRetry (Get-Partition -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetData.PartitionNumber)).FileSystemLabel
+        if ($dirtyBefore) {
+            $needed = @()
+            if (Test-Path -LiteralPath $legacyDirectory) { $needed += 'move perfect-backup to crispawn' }
+            elseif (!(Test-Path -LiteralPath $crispawnDirectory)) { $needed += 'create crispawn' }
+            if ($previousLabel -cne 'CRISPAWN') { $needed += 'set the label CRISPAWN' }
+            if ($needed.Count -gt 0) {
+                throw ('USB_NTFS_DIRTY: The backup volume needs repair before this update, which would change it (' + ($needed -join ', ') + ').')
+            }
+        }
         $ntfsBefore = if ($initialize) { $null } else { Get-NtfsSnapshot $dataMount }
         Add-PartitionAccessPath -DiskNumber (Assert-Target).Number -PartitionNumber $script:targetEsp.PartitionNumber -AccessPath $mount
         $mounted = $true
@@ -787,6 +798,10 @@ sleep 30
             ntfs_dirty_verified = $true
             grub_layout = $grubLayout
             media_marker = $mediaMarker
+            # ntfs_dirty is the state before this write; ntfs_dirty_after is read again below.
+            ntfs_dirty = $dirtyBefore
+            ntfs_dirty_after = $false
+            warnings = [string[]]@(if ($dirtyBefore) { 'USB_NTFS_DIRTY_CONTINUED' })
         }
     } catch {
         [IO.File]::WriteAllText((Join-Path $reportDir 'failure.txt'),
@@ -803,7 +818,10 @@ sleep 30
             }
         }
     }
-    if (!(Wait-DataVolumeClean)) {
+    if ($dirtyBefore) {
+        # Recorded, not repaired: the mark must survive for CRISPAWN's own check.
+        $finalResult['ntfs_dirty_after'] = [bool](Get-DataVolumeDirty)
+    } elseif (!(Wait-DataVolumeClean)) {
         if (!$initialize) {
             throw 'USB_NTFS_DIRTY: The backup volume became dirty during writing. Repair it in Windows before use.'
         }

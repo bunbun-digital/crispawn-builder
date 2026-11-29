@@ -17,7 +17,7 @@ type UsbDisk = { diskNumber: number; friendlyName: string; uniqueId: string; dis
 type InternalDisk = { diskNumber: number; friendlyName: string; sizeBytes: number; busType: string };
 type UsbPhase = keyof typeof strings.ja.usbProgress;
 type UsbProgress = { phase: UsbPhase; percent: number };
-type UsbWritten = { releaseVersion: string; removedEspSettings: string[] };
+type UsbWritten = { releaseVersion: string; removedEspSettings: string[]; ntfsDirty: boolean };
 type EjectOutcome = { ejected: boolean; vetoType: string | null; vetoName: string | null };
 type EjectState = { kind: "idle" | "busy" | "done" } | { kind: "failed"; detail: string };
 type ReleaseSupport = { tag: string; releaseId: string | null; configVersions: number[]; capabilities: string[] };
@@ -74,6 +74,7 @@ function App() {
   const [usbProgress, setUsbProgress] = useState<UsbProgress | null>(null);
   const [sourceIsoVersion, setSourceIsoVersion] = useState<string | null>(null);
   const [removedEspSettings, setRemovedEspSettings] = useState<string[]>([]);
+  const [ntfsDirty, setNtfsDirty] = useState(false);
   // The USB the last successful write went to, and its safe removal.
   const [writtenUsb, setWrittenUsb] = useState<UsbDisk | null>(null);
   const [eject, setEject] = useState<EjectState>({ kind: "idle" });
@@ -172,6 +173,7 @@ function App() {
     setUsbProgress(null);
     setSourceIsoVersion(null);
     setRemovedEspSettings([]);
+    setNtfsDirty(false);
     setWrittenUsb(null);
     setEject({ kind: "idle" });
   }
@@ -311,6 +313,7 @@ function App() {
       setUsbProgress({ phase: "complete", percent: 100 });
       setSourceIsoVersion(written.releaseVersion);
       setRemovedEspSettings(written.removedEspSettings);
+      setNtfsDirty(written.ntfsDirty);
       setWrittenUsb(disk);
       setEject({ kind: "idle" });
       setMessage(t.usbSaved);
@@ -599,6 +602,7 @@ function App() {
             <p className="completion-message" role="status">{message}</p>
             {output === "usb" && removedEspSettings.length > 0 &&
               <p className="completion-note">{t.espSettingsRemoved(removedEspSettings.join(", "))}</p>}
+            {output === "usb" && ntfsDirty && <p className="completion-note" role="note">{t.usbNtfsDirtyContinued}</p>}
             {output === "usb" && writtenUsb && <div className={`safe-removal ${eject.kind}`}>
               <p role="status">{eject.kind === "done" ? t.safeRemovalDone : t.safeRemovalNotice}</p>
               {eject.kind === "failed" && <p className="error" role="alert">{t.safeRemovalFailed(eject.detail)}</p>}

@@ -543,6 +543,10 @@ if ($mediaMarkers.Count -ne 1 -or $mediaMarkers[0].Name -cne $sampleMarkerName -
 if ($written.grub_layout -cne 'fallback_v1' -or $written.media_marker -cne $sampleMarkerName) {
     throw 'result.json does not record the fallback GRUB layout.'
 }
+if ($written.ntfs_dirty -ne $false -or $written.ntfs_dirty_after -ne $false -or @($written.warnings).Count -ne 0 -or
+    (Get-Content -LiteralPath (Join-Path $runReport 'result.json') -Raw) -notmatch '"warnings":\s*\[\s*\]') {
+    throw 'result.json of a clean update records an NTFS dirty warning.'
+}
 # An ISO that does not declare the fallback keeps the legacy grub.cfg.
 Set-RequestField 'grub_template' $null
 $runReport = New-MockWrite
@@ -557,6 +561,66 @@ if ($written.grub_layout -cne 'legacy' -or $null -ne $written.media_marker -or $
     !$legacyCfg.Contains('search --no-floppy --fs-uuid --set=pbroot 727D-50FB') -or $legacyCfg.Contains('crispawn-media-')) {
     throw 'An ISO without the GRUB fallback capability did not keep the legacy grub.cfg.'
 }
+# ISO-only on a dirty data volume: the update writes only the ESP, proceeds with a warning,
+# keeps the backups, and leaves the dirty mark for CRISPAWN's own check.
+$before = Get-BackupFixtureState
+$script:mockDirty = $true
+$runReport = New-MockWrite
+$null = . $helper -RequestPath $requestPath -Preflight
+Set-Item -Path function:Read-Sector -Value $mockReadSector
+Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
+$script:calls.Clear()
+Invoke-UsbWrite
+$rawResult = Get-Content -LiteralPath (Join-Path $runReport 'result.json') -Raw
+$written = $rawResult | ConvertFrom-Json
+if ($written.ntfs_dirty -ne $true -or $written.ntfs_dirty_after -ne $true -or
+    $rawResult -notmatch '"warnings":\s*\[\s*"USB_NTFS_DIRTY_CONTINUED"\s*\]' -or
+    !$written.ntfs_preserved -or !$written.ntfs_preservation.verified -or
+    (Get-BackupFixtureState) -cne $before -or
+    @($script:calls | Where-Object { $_ -like 'label:*' -or $_ -in @('clear','initialize','convert','partition','format') }).Count -ne 0 -or
+    (FileHash (Join-Path $espRoot 'crispawn.iso')) -cne $request.iso_sha256) {
+    throw "ISO-only update on a dirty data volume did not proceed with the warning:`n$rawResult"
+}
+# A dirty data volume that the update would have to change (here its label) is not written.
+$script:mockDataVolume.FileSystemLabel = 'Backup3TB'
+$runReport = New-MockWrite
+$null = . $helper -RequestPath $requestPath -Preflight
+Set-Item -Path function:Read-Sector -Value $mockReadSector
+Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
+$script:calls.Clear()
+try {
+    Invoke-UsbWrite
+    throw 'A dirty data volume was relabeled.'
+} catch {
+    if ($_.Exception.Message -notlike 'USB_NTFS_DIRTY:*set the label CRISPAWN*') { throw }
+}
+if ($script:mockDataVolume.FileSystemLabel -cne 'Backup3TB' -or @($script:calls | Where-Object { $_ -like 'label:*' }).Count -ne 0 -or
+    (Test-Path -LiteralPath (Join-Path $runReport 'result.json')) -or $script:calls.Contains('mount:' + $script:targetEsp.PartitionNumber)) {
+    throw 'A blocked dirty update changed the USB or wrote result.json.'
+}
+$script:mockDataVolume.FileSystemLabel = 'CRISPAWN'
+# A clean data volume that becomes dirty during the update still stops it.
+$script:mockDirty = $false
+$runReport = New-MockWrite
+$null = . $helper -RequestPath $requestPath -Preflight
+Set-Item -Path function:Read-Sector -Value $mockReadSector
+Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
+Set-Item -Path function:Start-Sleep -Value { param($Milliseconds) }
+$originalDirtyInstall = ${function:Install-BootIso}
+Set-Item -Path function:Install-BootIso -Value {
+    param([string]$mount)
+    $script:mockDirty = $true
+    return & $originalDirtyInstall $mount
+}
+try {
+    Invoke-UsbWrite
+    throw 'A data volume that became dirty during the update was accepted.'
+} catch {
+    if ($_.Exception.Message -notlike 'USB_NTFS_DIRTY:*became dirty during writing*') { throw }
+}
+if (Test-Path -LiteralPath (Join-Path $runReport 'result.json')) { throw 'A failed update wrote result.json.' }
+Remove-Item -Path function:Start-Sleep
+$script:mockDirty = $false
 # A backup file that changes during the update stops the write before result.json.
 $request.iso = $iso
 $request.iso_sha256 = $hash
