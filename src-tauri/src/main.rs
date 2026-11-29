@@ -171,7 +171,6 @@ struct PreparedUsb {
     disk: UsbDisk,
     reinitialize: bool,
     version: String,
-    confirmation_text: Option<String>,
 }
 
 #[derive(Default)]
@@ -187,11 +186,10 @@ struct UsbPlan {
     disk_name: String,
     disk_number: u32,
     size_bytes: u64,
+    serial_number: String,
     label_changed: bool,
     data: Option<DataSummary>,
     data_error: Option<String>,
-    /// What the user must type before an erasing write: the disk size in GB.
-    confirmation_text: Option<String>,
 }
 
 fn usb_mode(disk: &UsbDisk, reinitialize: bool) -> Result<&'static str, String> {
@@ -206,10 +204,6 @@ fn usb_mode(disk: &UsbDisk, reinitialize: bool) -> Result<&'static str, String> 
     } else {
         "initialize"
     })
-}
-
-fn size_confirmation(disk: &UsbDisk) -> String {
-    (disk.size_bytes / 1_000_000_000).to_string()
 }
 
 #[tauri::command]
@@ -274,7 +268,6 @@ async fn prepare_usb(
         } else {
             (None, None)
         };
-        let confirmation_text = (mode != "update").then(|| size_confirmation(&disk));
         let plan = UsbPlan {
             mode,
             release_version: base.version.clone(),
@@ -282,10 +275,10 @@ async fn prepare_usb(
             disk_name: disk.friendly_name.clone(),
             disk_number: disk.disk_number,
             size_bytes: disk.size_bytes,
+            serial_number: disk.serial_number.clone(),
             label_changed: disk.label_changed,
             data,
             data_error,
-            confirmation_text: confirmation_text.clone(),
         };
         *app.state::<PendingUsb>().0.lock().map_err(|error| error.to_string())? = Some(PreparedUsb {
             _staging: staging,
@@ -295,7 +288,6 @@ async fn prepare_usb(
             disk,
             reinitialize: reinitialize_usb,
             version: base.version,
-            confirmation_text,
         });
         Ok(plan)
     })
@@ -303,12 +295,10 @@ async fn prepare_usb(
     .map_err(|error| error.to_string())?
 }
 
-/// Write the staged USB after the user confirmed it.
+/// Write the staged USB after the user chose to write it in the confirmation dialog.
+/// The writer still re-checks the disk identity before it changes anything.
 #[tauri::command]
-async fn write_usb(
-    app: tauri::AppHandle,
-    confirmation: Option<String>,
-) -> Result<UsbWritten, String> {
+async fn write_usb(app: tauri::AppHandle) -> Result<UsbWritten, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let prepared = app
             .state::<PendingUsb>()
@@ -317,11 +307,6 @@ async fn write_usb(
             .map_err(|error| error.to_string())?
             .take()
             .ok_or("No USB write is waiting for confirmation.")?;
-        if let Some(expected) = &prepared.confirmation_text
-            && confirmation.as_deref().map(str::trim) != Some(expected.as_str())
-        {
-            return Err("The confirmation does not match. Nothing was written.".into());
-        }
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -460,7 +445,26 @@ mod tests {
     }
 
     #[test]
-    fn erasing_confirmation_is_the_disk_size_in_gb() {
-        assert_eq!(size_confirmation(&disk(true, true)), "3000");
+    fn erasing_plan_names_the_disk_and_asks_for_no_typed_value() {
+        let disk = disk(false, false);
+        let plan = UsbPlan {
+            mode: usb_mode(&disk, false).unwrap(),
+            release_version: "v1".into(),
+            local_iso: false,
+            disk_name: disk.friendly_name.clone(),
+            disk_number: disk.disk_number,
+            size_bytes: disk.size_bytes,
+            serial_number: disk.serial_number.clone(),
+            label_changed: false,
+            data: None,
+            data_error: None,
+        };
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["mode"], "initialize");
+        assert_eq!(json["diskName"], "USB HDD");
+        assert_eq!(json["diskNumber"], 5);
+        assert_eq!(json["sizeBytes"], 3_000_592_982_016u64);
+        assert_eq!(json["serialNumber"], disk.serial_number.as_str());
+        assert!(json.get("confirmationText").is_none());
     }
 }

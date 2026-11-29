@@ -201,7 +201,8 @@ footer {
 .untrusted-list p { margin: 0 0 6px; }
 .untrusted-list ul { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
 .untrusted-list strong { color: #8c1d18; }
-.confirm-type { display: grid; gap: 6px; margin: 16px 0; color: #8c1d18; font-weight: 600; }
+.erase-warning { margin: 12px 0; padding: 10px 14px; border-radius: 8px; background: #b3261e; color: #fff; font-weight: 700; }
+.confirm-actions button:focus-visible { outline: 3px solid #102741; outline-offset: 2px; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 20px; }
 .danger { background: #b3261e; border-color: #b3261e; color: #fff; }
 .danger:disabled, .primary:disabled { opacity: 0.45; }
