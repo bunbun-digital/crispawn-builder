@@ -12,14 +12,17 @@ type Language = keyof typeof strings;
 type Step = 0 | 1 | 2 | 3 | 4;
 type UsbDisk = { diskNumber: number; friendlyName: string; uniqueId: string; diskPath: string; serialNumber: string;
   sizeBytes: number; driveLetter: string | null; layoutStamp: string; prepared: boolean; labelChanged: boolean;
-  crispawnData: boolean; eligible: boolean; issue: keyof typeof strings.ja.usbIssue | null };
+  crispawnData: boolean; untrustedBackups: number; markerWarnings: number; eligible: boolean;
+  issue: keyof typeof strings.ja.usbIssue | null };
 type InternalDisk = { diskNumber: number; friendlyName: string; sizeBytes: number; busType: string };
 type UsbPhase = keyof typeof strings.ja.usbProgress;
 type UsbProgress = { phase: UsbPhase; percent: number };
 type UsbWritten = { releaseVersion: string; removedEspSettings: string[] };
 type ReleaseSupport = { tag: string; releaseId: string | null; configVersions: number[]; capabilities: string[] };
 type LocalIso = { path: string; sha256: string; support: ReleaseSupport };
-type DataSummary = { volumeLabel: string; volumeBytes: number; freeBytes: number; backupCount: number; backupBytes: number };
+type BackupSet = { name: string; untrusted: boolean; markers: string[] };
+type DataSummary = { volumeLabel: string; volumeBytes: number; freeBytes: number; backupCount: number; backupBytes: number;
+  backupSets: BackupSet[]; untrustedBackupCount: number; markerWarnings: string[] };
 type UsbPlan = { mode: "update" | "initialize" | "reinitialize"; releaseVersion: string; localIso: boolean;
   diskName: string; diskNumber: number; sizeBytes: number; labelChanged: boolean; data: DataSummary | null;
   dataError: string | null; confirmationText: string | null };
@@ -512,7 +515,10 @@ function App() {
                         <small>{t.diskNumber} {disk.diskNumber} · {Math.round(disk.sizeBytes / 1_000_000_000)} GB · {disk.eligible
                           ? disk.prepared ? disk.labelChanged ? t.usbPreparedRenamed : t.usbPrepared
                           : disk.crispawnData ? t.usbHasCrispawnData : t.usbNeedsInitialization
-                          : t.usbIssue[disk.issue ?? "noIdentity"]}</small></span>
+                          : t.usbIssue[disk.issue ?? "noIdentity"]}</small>
+                        {(disk.untrustedBackups > 0 || disk.markerWarnings > 0) && <small className="untrusted-backups">
+                          {[disk.untrustedBackups > 0 && t.usbUntrustedBackups(disk.untrustedBackups),
+                            disk.markerWarnings > 0 && t.usbMarkerWarnings].filter(Boolean).join(" · ")}</small>}</span>
                       <span className="drive-badge">{disk.driveLetter ?? t.noDriveLetter}</span>
                       <input type="radio" name="usbDisk" value={usbKey(disk)} disabled={!disk.eligible} checked={usbDiskId === usbKey(disk)}
                         onChange={() => { setUsbDiskId(usbKey(disk)); setReinitializeUsb(false); }} />
@@ -617,12 +623,24 @@ function App() {
           {plan.data && <>
             <dt>{erasing ? t.confirmBackupsErased : t.confirmBackupsKept}</dt>
             <dd>{t.backupCount(plan.data.backupCount)} · {gigabytes(plan.data.backupBytes)}</dd>
+            <dt>{t.confirmUntrustedBackups}</dt>
+            <dd className={plan.data.untrustedBackupCount > 0 ? "untrusted-backups" : undefined}>
+              {t.backupCount(plan.data.untrustedBackupCount)}</dd>
             {erasing ? <><dt>{t.confirmUsed}</dt>
               <dd>{gigabytes(plan.data.volumeBytes - plan.data.freeBytes)} / {gigabytes(plan.data.volumeBytes)}</dd></>
               : <><dt>{t.confirmFree}</dt>
               <dd>{gigabytes(plan.data.freeBytes)} / {gigabytes(plan.data.volumeBytes)}</dd></>}
           </>}
         </dl>
+        {plan.data && plan.data.untrustedBackupCount > 0 && <div className="untrusted-list">
+          <p>{erasing ? t.confirmUntrustedErased : t.confirmUntrustedKept}</p>
+          <ul>{plan.data.backupSets.filter(set => set.untrusted).map(set =>
+            <li key={set.name}><code>{set.name}</code> <strong>{t.untrustedBackupSuffix}</strong></li>)}</ul>
+        </div>}
+        {plan.data && plan.data.markerWarnings.length > 0 && <div className="untrusted-list">
+          <p>{t.confirmMarkerWarnings}</p>
+          <ul>{plan.data.markerWarnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
+        </div>}
         {plan.dataError && <p className="setting-note">{t.confirmDataUnreadable} {plan.dataError}</p>}
         {plan.mode === "update" && plan.labelChanged && <p className="setting-note">{t.confirmLabelChanged}</p>}
         {plan.confirmationText && <label className="confirm-type">{t.confirmTypeSize(plan.confirmationText)}

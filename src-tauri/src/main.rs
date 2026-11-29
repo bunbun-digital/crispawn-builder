@@ -439,6 +439,8 @@ mod tests {
             prepared,
             label_changed: false,
             crispawn_data,
+            untrusted_backups: 0,
+            marker_warnings: 0,
             eligible: true,
             issue: None,
         }

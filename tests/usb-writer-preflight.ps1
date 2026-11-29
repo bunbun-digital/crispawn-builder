@@ -325,6 +325,11 @@ Assert-EraseRefused 'extra partition, CRISPAWN label'
 $script:mockDataVolume.FileSystemLabel = 'Backup3TB'
 Assert-EraseRefused 'renamed label with crispawn directory'
 Remove-Item -LiteralPath (Join-Path $dataRoot 'crispawn') -Recurse -Force
+# Untrusted-backup markers are backup data: a disk holding only markers is not erased either.
+$null = New-Item -ItemType Directory -Path (Join-Path $dataRoot 'crispawn\untrusted') -Force
+[IO.File]::WriteAllText((Join-Path $dataRoot 'crispawn\untrusted\00-NTFS_VERIFY_FAILED.json'), '{}')
+Assert-EraseRefused 'renamed label with only untrusted-backup markers'
+Remove-Item -LiteralPath (Join-Path $dataRoot 'crispawn') -Recurse -Force
 $null = New-Item -ItemType Directory -Path (Join-Path $dataRoot 'perfect-backup')
 Assert-EraseRefused 'renamed label with legacy directory'
 Remove-Item -LiteralPath (Join-Path $dataRoot 'perfect-backup') -Recurse -Force
@@ -384,11 +389,31 @@ $mockReadSector = {
 }
 $backupFiles = @('crispawn\backups\2026-11-01-pc1\part-000.img', 'crispawn\backups\2026-11-01-pc1\manifest.json',
     'crispawn\backups\2026-11-20-pc2\part-000.img')
+# CRISPAWN untrusted-backup markers (crispawn\untrusted\<session>-NTFS_VERIFY_FAILED.json):
+# one names its own session, one names only another session's archive folder, one is malformed.
+$markedSession = '0123456789abcdef0123456789abcdef'
+$archiveOnlySession = 'aaaabbbbccccddddeeeeffff00001111'
+$archiveOnlySet = '11112222333344445555666677778888-00'
+$malformedSession = '99990000aaaabbbbccccddddeeeeffff'
+$backupFiles += @("crispawn\backups\$markedSession-00\data\data-000000.pbk",
+    "crispawn\backups\$archiveOnlySet\data\data-000000.pbk", "crispawn\backups\$malformedSession-00\data\data-000000.pbk")
 foreach ($relative in $backupFiles) {
     $path = Join-Path $dataRoot $relative
     $null = New-Item -ItemType Directory -Path (Split-Path $path) -Force
     [IO.File]::WriteAllBytes($path, [Text.Encoding]::ASCII.GetBytes('backup ' + $relative))
 }
+$markers = [ordered]@{
+    "crispawn\untrusted\$markedSession-NTFS_VERIFY_FAILED.json" = '{"schema":1,"session_id":"' + $markedSession +
+        '","archives":["crispawn/backups/' + $markedSession + '-00"],"failures":[{"path":"data/data-000000.pbk"}],"files_checked":4}'
+    "crispawn\untrusted\$archiveOnlySession-NTFS_VERIFY_FAILED.json" = '{"schema":1,"session_id":"' + $archiveOnlySession +
+        '","archives":["crispawn/backups/' + $archiveOnlySet + '"],"failures":[],"files_checked":2}'
+    "crispawn\untrusted\$malformedSession-NTFS_VERIFY_FAILED.json" = '{"schema":1,"session_id":'
+}
+$null = New-Item -ItemType Directory -Path (Join-Path $dataRoot 'crispawn\untrusted') -Force
+foreach ($entry in $markers.GetEnumerator()) {
+    [IO.File]::WriteAllText((Join-Path $dataRoot $entry.Key), $entry.Value, [Text.UTF8Encoding]::new($false))
+}
+$backupFiles += @($markers.Keys)
 function Get-BackupFixtureState {
     return @($backupFiles | ForEach-Object {
         $item = Get-Item -LiteralPath (Join-Path $dataRoot $_)
@@ -425,11 +450,31 @@ if ((FileHash (Join-Path $espRoot 'crispawn.iso')) -cne $request.iso_sha256) { t
 $preservation = $written.ntfs_preservation
 if (!$written.ntfs_preserved -or !$preservation.verified -or
     $preservation.partition_offset -ne $data.Offset -or $preservation.partition_bytes -ne $data.Size -or
-    $preservation.volume_serial -cne '1122334455667788' -or $preservation.backup_count -ne 2 -or
-    (@($preservation.backups) -join ',') -cne '2026-11-01-pc1,2026-11-20-pc2' -or
-    $preservation.entry_count -ne 5 -or $preservation.previous_volume_label -cne 'Backup3TB' -or
+    $preservation.volume_serial -cne '1122334455667788' -or $preservation.backup_count -ne 5 -or
+    (@($preservation.backups) -join ',') -cne "$markedSession-00,$archiveOnlySet,2026-11-01-pc1,2026-11-20-pc2,$malformedSession-00" -or
+    $preservation.entry_count -ne 14 -or $preservation.untrusted_entry_count -ne 3 -or
+    $preservation.previous_volume_label -cne 'Backup3TB' -or
     (@($written.removed_esp_settings) -join ',') -cne 'crispawn-config.json') {
     throw 'result.json does not record the preserved NTFS state.'
+}
+# The backup inventory in result.json marks each set named by a marker, with the marker file.
+$expectedSets = @(
+    "$markedSession-00|True|$markedSession-NTFS_VERIFY_FAILED.json",
+    "$archiveOnlySet|True|$archiveOnlySession-NTFS_VERIFY_FAILED.json",
+    '2026-11-01-pc1|False|',
+    '2026-11-20-pc2|False|',
+    "$malformedSession-00|True|$malformedSession-NTFS_VERIFY_FAILED.json"
+) -join "`n"
+$actualSets = @($preservation.backup_sets | ForEach-Object {
+    $_.name + '|' + $_.untrusted + '|' + (@($_.markers) -join ',')
+}) -join "`n"
+if ($actualSets -cne $expectedSets -or $preservation.untrusted_backup_count -ne 3) {
+    throw "result.json backup inventory does not mark the untrusted sets:`n$actualSets"
+}
+$warnings = @($preservation.marker_warnings)
+if ($warnings.Count -ne 1 -or !$warnings[0].StartsWith("$malformedSession-NTFS_VERIFY_FAILED.json: ") -or
+    @($preservation.untrusted_markers).Count -ne 3) {
+    throw 'A malformed untrusted-backup marker was not reported with a warning.'
 }
 if ($script:mockDataVolume.FileSystemLabel -cne 'CRISPAWN' -or !$script:calls.Contains('label:CRISPAWN')) {
     throw 'The renamed data volume label was not restored.'
@@ -455,6 +500,33 @@ try {
 if (Test-Path -LiteralPath (Join-Path $runReport 'result.json')) { throw 'A failed update wrote result.json.' }
 if (@(Get-ChildItem -LiteralPath $runReport -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -ne 0) {
     throw 'A failed update left a volume mounted.'
+}
+# Markers are kept like backups: a marker rewritten with the same size, or removed, during
+# the update stops the write before result.json.
+$markerPath = Join-Path $dataRoot "crispawn\untrusted\$markedSession-NTFS_VERIFY_FAILED.json"
+$markerText = [IO.File]::ReadAllText($markerPath)
+$markerChanges = @(
+    { [IO.File]::WriteAllText($markerPath, $markerText.Replace('"files_checked":4', '"files_checked":5'), [Text.UTF8Encoding]::new($false)) },
+    { Remove-Item -LiteralPath $markerPath }
+)
+foreach ($change in $markerChanges) {
+    $runReport = New-MockWrite
+    $null = . $helper -RequestPath $requestPath -Preflight
+    Set-Item -Path function:Read-Sector -Value $mockReadSector
+    $script:markerChange = $change
+    Set-Item -Path function:Install-BootIso -Value {
+        param([string]$mount)
+        & $script:markerChange
+        return & $originalInstall $mount
+    }
+    try {
+        Invoke-UsbWrite
+        throw 'A changed untrusted-backup marker was accepted.'
+    } catch {
+        if ($_.Exception.Message -notlike 'USB_NTFS_CHANGED:*untrusted*') { throw }
+    }
+    if (Test-Path -LiteralPath (Join-Path $runReport 'result.json')) { throw 'A failed update wrote result.json.' }
+    [IO.File]::WriteAllText($markerPath, $markerText, [Text.UTF8Encoding]::new($false))
 }
 # Keep the fixtures only when a check fails, for inspection.
 Remove-Item -LiteralPath $preflightFixtureRoot -Recurse -Force
