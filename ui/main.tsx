@@ -18,6 +18,8 @@ type InternalDisk = { diskNumber: number; friendlyName: string; sizeBytes: numbe
 type UsbPhase = keyof typeof strings.ja.usbProgress;
 type UsbProgress = { phase: UsbPhase; percent: number };
 type UsbWritten = { releaseVersion: string; removedEspSettings: string[] };
+type EjectOutcome = { ejected: boolean; vetoType: string | null; vetoName: string | null };
+type EjectState = { kind: "idle" | "busy" | "done" } | { kind: "failed"; detail: string };
 type ReleaseSupport = { tag: string; releaseId: string | null; configVersions: number[]; capabilities: string[] };
 type LocalIso = { path: string; sha256: string; support: ReleaseSupport };
 type BackupSet = { name: string; untrusted: boolean; markers: string[] };
@@ -72,6 +74,9 @@ function App() {
   const [usbProgress, setUsbProgress] = useState<UsbProgress | null>(null);
   const [sourceIsoVersion, setSourceIsoVersion] = useState<string | null>(null);
   const [removedEspSettings, setRemovedEspSettings] = useState<string[]>([]);
+  // The USB the last successful write went to, and its safe removal.
+  const [writtenUsb, setWrittenUsb] = useState<UsbDisk | null>(null);
+  const [eject, setEject] = useState<EjectState>({ kind: "idle" });
   const [releaseSupport, setReleaseSupport] = useState<ReleaseSupport | null>(null);
   const [releaseSupportError, setReleaseSupportError] = useState("");
   const [releaseSupportLoading, setReleaseSupportLoading] = useState(false);
@@ -167,6 +172,22 @@ function App() {
     setUsbProgress(null);
     setSourceIsoVersion(null);
     setRemovedEspSettings([]);
+    setWrittenUsb(null);
+    setEject({ kind: "idle" });
+  }
+
+  // Safely Remove Hardware for the USB just written. Windows refuses while a file or an
+  // Explorer window on the USB is open; the user closes it and presses the button again.
+  async function ejectUsb() {
+    if (!writtenUsb) return;
+    setEject({ kind: "busy" });
+    try {
+      const outcome = await invoke<EjectOutcome>("eject_usb", { disk: writtenUsb });
+      setEject(outcome.ejected ? { kind: "done" }
+        : { kind: "failed", detail: [outcome.vetoName, outcome.vetoType].filter(Boolean).join(" · ") });
+    } catch (failure) {
+      setEject({ kind: "failed", detail: String(failure) });
+    }
   }
 
   function go(next: Step) {
@@ -263,7 +284,11 @@ function App() {
 
   function usbError(failure: unknown) {
     const text = String(failure);
-    return text.includes("USB_CRISPAWN_DATA_PRESENT") ? t.usbCrispawnDataNeedsChoice : text;
+    if (text.includes("USB_CRISPAWN_DATA_PRESENT")) return t.usbCrispawnDataNeedsChoice;
+    // Windows reports the NTFS dirty bit only to administrators, so the elevated writer
+    // checks it before it changes anything.
+    if (text.includes("USB_NTFS_DIRTY")) return t.usbNtfsDirty(selectedUsb?.driveLetter?.split(",")[0].trim() ?? null);
+    return text;
   }
 
   // Closing the confirmation, either way, clears the reinitialization choice.
@@ -275,6 +300,7 @@ function App() {
       await invoke("cancel_usb").catch(() => undefined);
       return;
     }
+    const disk = selectedUsb ?? null;
     setPending(true);
     let unlisten: (() => void) | undefined;
     try {
@@ -285,16 +311,20 @@ function App() {
       setUsbProgress({ phase: "complete", percent: 100 });
       setSourceIsoVersion(written.releaseVersion);
       setRemovedEspSettings(written.removedEspSettings);
+      setWrittenUsb(disk);
+      setEject({ kind: "idle" });
       setMessage(t.usbSaved);
       setStep(4);
     } catch (failure) {
       setUsbProgress(null);
       setStep(2);
       setError(usbError(failure));
+      // Only a failed write lists the USB again. After a successful one, reading it would
+      // mount the volumes the writer just flushed and dismounted for removal.
+      void refreshUsb();
     } finally {
       unlisten?.();
       setPending(false);
-      void refreshUsb();
     }
   }
 
@@ -569,6 +599,12 @@ function App() {
             <p className="completion-message" role="status">{message}</p>
             {output === "usb" && removedEspSettings.length > 0 &&
               <p className="completion-note">{t.espSettingsRemoved(removedEspSettings.join(", "))}</p>}
+            {output === "usb" && writtenUsb && <div className={`safe-removal ${eject.kind}`}>
+              <p role="status">{eject.kind === "done" ? t.safeRemovalDone : t.safeRemovalNotice}</p>
+              {eject.kind === "failed" && <p className="error" role="alert">{t.safeRemovalFailed(eject.detail)}</p>}
+              {eject.kind !== "done" && <button type="button" className="primary" disabled={eject.kind === "busy"}
+                onClick={() => void ejectUsb()}>{eject.kind === "busy" ? t.safeRemoving : t.safeRemove}</button>}
+            </div>}
             {error && <p className="error" role="alert">{error}</p>}
             <div className="completion-details"><Summary />
               {output === "usb" && selectedUsb && <div className="completion-target"><ChoiceIcon kind="usb" />

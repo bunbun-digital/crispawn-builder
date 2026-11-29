@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use crispawn_builder_core::efi::{self, LocalIso};
 use crispawn_builder_core::image::{self, ReleaseSupport, Writer};
 use crispawn_builder_core::release;
-use crispawn_builder_core::usb::{self, DataSummary, InternalDisk, UsbDisk};
+use crispawn_builder_core::usb::{self, DataSummary, EjectOutcome, InternalDisk, UsbDisk};
 use crispawn_builder_core::{Completion, Language, Project, RuntimeOptions, validate_project};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
@@ -342,6 +342,14 @@ fn cancel_usb(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Ejects the USB disk the GUI wrote, like Safely Remove Hardware.
+#[tauri::command]
+async fn eject_usb(disk: UsbDisk) -> Result<EjectOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || usb::eject_usb(&disk))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 fn usb_progress(app: &tauri::AppHandle, phase: &str, percent: u8) {
     let _ = app.emit(
         "usb-write-progress",
@@ -400,6 +408,7 @@ fn main() {
             prepare_usb,
             write_usb,
             cancel_usb,
+            eject_usb,
             save_iso,
             exit_builder
         ])

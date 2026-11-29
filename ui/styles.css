@@ -206,3 +206,8 @@ footer {
 .confirm-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 20px; }
 .danger { background: #b3261e; border-color: #b3261e; color: #fff; }
 .danger:disabled, .primary:disabled { opacity: 0.45; }
+.safe-removal { margin: -10px auto 26px; max-width: 600px; padding: 14px 16px; border-radius: 10px; border-left: 5px solid #b3261e; background: #fdf1f0; color: #5f1410; text-align: left; }
+.safe-removal p { margin: 0 0 10px; font-weight: 600; }
+.safe-removal.done { border-left-color: #2e7d32; background: #edf7ee; color: #1b4d1e; }
+.safe-removal.done p { margin: 0; }
+.safe-removal .error { font-weight: 400; }

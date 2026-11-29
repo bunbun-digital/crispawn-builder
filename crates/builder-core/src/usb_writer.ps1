@@ -100,6 +100,60 @@ function Wait-DataVolumeClean {
     }
     return $false
 }
+# True when the volume was locked and dismounted, false when another program holds it
+# open. A volume in use is never dismounted by force: that could lose the other program's
+# writes. Windows mounts the volume again on its next access.
+function Dismount-UsbVolume([string]$volumePath) {
+    if (!('CrispawnVolume' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CrispawnVolume {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputSize, IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
+    const uint FSCTL_LOCK_VOLUME = 0x00090018;
+    const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
+    public static bool LockAndDismount(string path) {
+        using (SafeFileHandle handle = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (handle.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            uint returned;
+            if (!DeviceIoControl(handle, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { return false; }
+            if (!DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            return true;
+        }
+    }
+}
+'@
+    }
+    return [CrispawnVolume]::LockAndDismount($volumePath.TrimEnd('\'))
+}
+# After a successful write: flush the ESP and the data volume and dismount them, so that
+# unplugging the USB cannot leave the NTFS volume dirty. CRISPAWN refuses to boot from a
+# dirty data volume. Each volume is reported as 'dismounted', 'flushed' (in use, so only
+# flushed) or 'failed: <reason>'. A failure here does not undo a write that is verified.
+function Close-UsbVolumes {
+    $state = [ordered]@{}
+    foreach ($name in @('esp','data')) {
+        $target = if ($name -eq 'esp') { $script:targetEsp } else { $script:targetData }
+        try {
+            $disk = Assert-Target
+            $partition = Get-Partition -DiskNumber $disk.Number -PartitionNumber $target.PartitionNumber -ErrorAction Stop
+            $volume = Get-Volume -Partition $partition -ErrorAction Stop
+            if (!$volume -or !$volume.Path) { throw 'The volume has no volume path.' }
+            Write-VolumeCache -Path ([string]$volume.Path) -ErrorAction Stop
+            $state[$name] = if (Dismount-UsbVolume ([string]$volume.Path)) { 'dismounted' } else { 'flushed' }
+        } catch {
+            $state[$name] = 'failed: ' + $_.Exception.Message
+        }
+    }
+    return $state
+}
 $CrispawnLabels = @('CRISPAWN','PERFECTBACKUP')
 # BEGIN backup-inventory
 # Shared with the read-only USB inventory in usb.rs, which runs this section unchanged.
@@ -721,6 +775,8 @@ sleep 30
             throw 'USB_NTFS_DIRTY: Newly formatted data volume is still dirty after repair.'
         }
     }
+    Report-Progress 'closingVolumes' 97
+    $finalResult['volumes_closed'] = Close-UsbVolumes
     [IO.File]::WriteAllText($resultPath, ($finalResult | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
     Report-Progress 'verifyingFinal' 99
 }

@@ -374,6 +374,14 @@ function Set-Volume { [CmdletBinding()] param($InputObject,[string]$NewFileSyste
     $script:calls.Add('label:' + $NewFileSystemLabel)
     $script:mockDataVolume.FileSystemLabel = $NewFileSystemLabel
 }
+# Volumes are flushed and dismounted after a successful write; a volume in use is only flushed.
+function Write-VolumeCache { [CmdletBinding()] param([string[]]$Path) $script:calls.Add('flush:' + ($Path -join ',')) }
+$script:mockInUse = @()
+$mockDismount = {
+    param([string]$volumePath)
+    $script:calls.Add('dismount:' + $volumePath)
+    return $volumePath -notin $script:mockInUse
+}
 $mockReadSector = {
     param([UInt64]$offset)
     $null = Assert-Target
@@ -448,7 +456,9 @@ $runReport = New-MockWrite
 $result = . $helper -RequestPath $requestPath -Preflight
 if ($result -ne 'USB_PREFLIGHT_OK') { throw 'Renamed prepared USB preflight failed.' }
 Set-Item -Path function:Read-Sector -Value $mockReadSector
+Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
 $script:calls.Clear()
+$script:mockInUse = @($script:mockEspVolume.Path)
 Invoke-UsbWrite
 $written = Get-Content -LiteralPath (Join-Path $runReport 'result.json') -Raw | ConvertFrom-Json
 $destructive = @($script:calls | Where-Object { $_ -in @('clear','initialize','convert','partition','format') })
@@ -487,12 +497,20 @@ if ($warnings.Count -ne 1 -or !$warnings[0].StartsWith("$malformedSession-NTFS_V
 if ($script:mockDataVolume.FileSystemLabel -cne 'CRISPAWN' -or !$script:calls.Contains('label:CRISPAWN')) {
     throw 'The renamed data volume label was not restored.'
 }
+$closed = $written.volumes_closed
+if ($closed.esp -cne 'flushed' -or $closed.data -cne 'dismounted' -or
+    !$script:calls.Contains('flush:' + $script:mockEspVolume.Path) -or !$script:calls.Contains('flush:' + $script:mockDataVolume.Path) -or
+    !$script:calls.Contains('dismount:' + $script:mockDataVolume.Path)) {
+    throw 'The written volumes were not flushed and dismounted for removal.'
+}
+$script:mockInUse = @()
 # A backup file that changes during the update stops the write before result.json.
 $request.iso = $iso
 $request.iso_sha256 = $hash
 $runReport = New-MockWrite
 $null = . $helper -RequestPath $requestPath -Preflight
 Set-Item -Path function:Read-Sector -Value $mockReadSector
+Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
 $originalInstall = ${function:Install-BootIso}
 Set-Item -Path function:Install-BootIso -Value {
     param([string]$mount)
@@ -521,6 +539,7 @@ foreach ($change in $markerChanges) {
     $runReport = New-MockWrite
     $null = . $helper -RequestPath $requestPath -Preflight
     Set-Item -Path function:Read-Sector -Value $mockReadSector
+    Set-Item -Path function:Dismount-UsbVolume -Value $mockDismount
     $script:markerChange = $change
     Set-Item -Path function:Install-BootIso -Value {
         param([string]$mount)
