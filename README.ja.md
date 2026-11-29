@@ -47,7 +47,7 @@ CRISPAWN BuilderはWindowsでCRISPAWN LiveOSの起動用USBを作るアプリで
 
 ISOとともに照合用の`.sha256`と`.json`が生成されます。ISO生成はアプリ内で完結し、Python、xorriso、補助プログラムのインストールは不要です。
 
-runtime v2のベースISOから設定入りISOを作るには、対応設定を宣言する`/etc/perfect-backup/release-capabilities.json`が必要です。このファイルがないというエラーが出た場合は、配布元から修正版のベースISOを入手してください。
+runtime v2のベースISOから設定入りISOを作るには、対応設定を宣言する`/etc/perfect-backup/release-capabilities.json`が必要です。このファイルがないというエラーが出た場合は、配布元から修正版のベースISOを入手してください。設定は、ベースISOに組み込まれた`/etc/perfect-backup/live.json`をもとに作ります。Builderが書き換えるのは画面で選べる項目だけで、そのほかの項目は入れ子の中身も含めてそのまま残ります。
 
 OSS版のバックアップ保存先はローカルUSBです。SMB、S3、Wi-Fi設定、ドライバー組み込みには対応していません。
 

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cpio::{Archive, CAPABILITIES, CONFIG};
 use crate::iso9660::Image;
-use crate::runtime::image_settings;
+use crate::runtime::{image_settings, image_settings_over};
 use crate::{Project, plan, validate_project};
 
 const ISO_LIMIT: u64 = 100_000_000;
@@ -84,7 +84,8 @@ impl Writer {
         } else {
             Some(plan(project)?.into_bytes())
         };
-        let payload = image_settings(project)?;
+        // Checks the settings early; the written runtime is built on the ISO's own.
+        image_settings(project)?;
         if expected_sha256.len() != 64
             || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -128,7 +129,7 @@ impl Writer {
         let signed_files = signed_file_digests(&image)?;
         let mut archive = Archive::read_xz(image.read_file("boot/initrd")?)?;
         let (settings, configuration_schema_version) =
-            select_settings(&archive, legacy_config.as_deref(), &payload)?;
+            select_settings(&archive, legacy_config.as_deref(), project)?;
         archive.replace_settings(&settings)?;
         let initrd = archive.to_xz()?;
         image.replace_file("boot/initrd", &initrd, ISO_LIMIT as usize)?;
@@ -198,8 +199,14 @@ fn signed_file_digests(image: &Image) -> Result<Vec<(&'static str, String)>, Str
 fn select_settings(
     archive: &Archive,
     legacy: Option<&[u8]>,
-    payload: &Value,
+    project: &Project,
 ) -> Result<(Vec<u8>, u64), String> {
+    // Start from the ISO's own runtime so the keys the Builder does not manage survive.
+    let embedded = archive
+        .get(CONFIG)
+        .filter(|entry| entry.is_regular())
+        .and_then(|entry| serde_json::from_slice::<Value>(&entry.data).ok());
+    let payload = image_settings_over(embedded.as_ref(), project)?;
     let runtime = payload
         .get("runtime")
         .ok_or("Runtime settings are missing")?;
@@ -484,5 +491,47 @@ mod tests {
         let required = required_capabilities(&runtime["runtime"]).unwrap();
         assert!(required.contains("processing.verify_after_write"));
         assert!(required.contains("failure.stay"));
+    }
+
+    #[test]
+    fn reconfiguring_keeps_unknown_keys_of_the_embedded_live_json() {
+        let embedded = crate::runtime::tests::embedded_with_unknown_keys();
+        let capabilities = json!({
+            "kind": "crispawn.release_capabilities",
+            "schema_version": 1,
+            "release_id": "test5",
+            "architecture": "x86_64",
+            "kernel_build": "6.12.0-test",
+            "live_config_versions": [1, 2],
+            "capabilities": [
+                "processing.auto", "sources.all_internal", "startup.auto_copy",
+                "destination.usb_disk", "completion.poweroff", "ui.gui", "ui.lang.ja",
+                "ui.lang.en", "logging.always", "processing.profile.balanced",
+            ],
+        });
+        let config = serde_json::to_vec(&embedded).unwrap();
+        let capabilities = serde_json::to_vec(&capabilities).unwrap();
+        let mut archive = Archive::for_test(&[(CONFIG, &config), (CAPABILITIES, &capabilities)]);
+        let mut project = Project {
+            language: crate::Language::English,
+            start_seconds: 10,
+            ..Project::default()
+        };
+        project.options.probe_interval_ms = 500;
+
+        let (settings, version) = select_settings(&archive, None, &project).unwrap();
+        assert_eq!(version, 2);
+        archive.replace_settings(&settings).unwrap();
+        let readback = Archive::read_xz(&archive.to_xz().unwrap()).unwrap();
+        let written: Value = serde_json::from_slice(&readback.get(CONFIG).unwrap().data).unwrap();
+
+        let mut expected = embedded;
+        expected["ui"]["language"] = json!("en");
+        expected["diagnostics"]["probe_interval_ms"] = json!(500);
+        assert_eq!(written, expected);
+        assert_eq!(
+            written["diagnostics"],
+            json!({"probe_interval_ms": 500, "console_shell": true})
+        );
     }
 }

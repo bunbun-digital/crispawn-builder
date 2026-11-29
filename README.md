@@ -47,7 +47,7 @@ On an already prepared CRISPAWN USB disk, the Builder retains the NTFS data part
 
 The output includes the ISO and `.sha256` and `.json` verification files. ISO creation runs inside the application; Python, xorriso, and extra helper programs are not needed.
 
-To create an ISO with settings from a runtime v2 base ISO, the base must include `/etc/perfect-backup/release-capabilities.json`, which declares its supported settings. If the Builder reports that this file is missing, obtain a corrected base ISO from its distributor.
+To create an ISO with settings from a runtime v2 base ISO, the base must include `/etc/perfect-backup/release-capabilities.json`, which declares its supported settings. If the Builder reports that this file is missing, obtain a corrected base ISO from its distributor. The settings start from the base ISO's own `/etc/perfect-backup/live.json`: the Builder writes only the fields it offers, and every other key in that file, nested ones included, is kept.
 
 The community edition supports the local USB backup destination. SMB, S3, Wi-Fi settings, and driver installation are unavailable.
 
