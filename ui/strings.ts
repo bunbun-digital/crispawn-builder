@@ -37,7 +37,7 @@ export const strings = {
     usbPreparedRenamed: "準備済み（ラベルが変更されています）・保存領域を維持",
     usbHasCrispawnData: "CRISPAWNのバックアップあり・この構成のままでは更新できません",
     usbCrispawnDataNeedsChoice: "このディスクにはCRISPAWNのバックアップがあります。構成が準備済みの形と違うため、起動用ISOだけの更新はできません。消してよい場合だけ「このUSBを初期化して作り直す」を選んでください。",
-    usbNtfsDirty: (drive: string | null) => `このUSBの保存領域（NTFS）は「修復が必要」な状態です。安全な取り外しをせずに抜いたときなどに、Windowsがこの印を付けます。この状態ではCRISPAWNが起動を止めることがあり、Builderも書き込みません。管理者として開いたコマンドプロンプトで「chkdsk ${drive ?? "（保存領域のドライブ文字）:"} /f」を実行して修復してください。エクスプローラーでドライブを右クリックし、「プロパティ」→「ツール」→「チェック」でも修復できます。修復後、もう一度書き込んでください。バックアップを消してよい場合は「このUSBを初期化して作り直す」も選べます。`,
+    usbNtfsDirty: (drive: string | null) => `このUSBの保存領域（NTFS）は「修復が必要」な状態です。安全な取り外しをせずに抜いたときなどに、Windowsがこの印を付けます。今回の書き込みでは保存領域の名前やフォルダも直す必要があるため、修復が済むまで書き込みません。管理者として開いたコマンドプロンプトで「chkdsk ${drive ?? "（保存領域のドライブ文字）:"} /f」を実行して修復してください。エクスプローラーでドライブを右クリックし、「プロパティ」→「ツール」→「チェック」でも修復できます。修復後、もう一度書き込んでください。バックアップを消してよい場合は「このUSBを初期化して作り直す」も選べます。`,
     safeRemove: "安全に取り外す", safeRemoving: "取り外し中…",
     safeRemovalNotice: "取り外す前に『安全に取り外す』を押してください。そのまま抜くと、CRISPAWN が起動できなくなることがあります。",
     safeRemovalDone: "安全に取り外せる状態になりました。USBを抜いてください。",
@@ -78,6 +78,7 @@ export const strings = {
     usbCompleteTitle: "起動用USBが完成しました", isoCompleteTitle: "ISOファイルが完成しました",
     sourceIsoVersion: "元のISOのバージョン",
     espSettingsRemoved: (files: string) => `USBに残っていた以前の起動設定（${files}）を削除しました。今回選んだ設定が使われます。`,
+    usbNtfsDirtyContinued: "バックアップ用の NTFS 領域は前回正しく取り外されていません。CRISPAWN の起動時に確認して続行します。Windows でディスクの検査を求められることがあります。",
     usbProgress: {
       checkingRelease: "GitHubの最新リリースを確認中", downloadingIso: "GitHubからISOを取得中（保存済みなら再利用）", configuringIso: "ISOに設定を組み込み中",
       checkingIso: "ISOを照合中", extractingEfi: "ISOから署名済み起動ファイルを取り出し中",
@@ -128,7 +129,7 @@ export const strings = {
     usbPreparedRenamed: "Prepared (label renamed) · data partition retained",
     usbHasCrispawnData: "Holds CRISPAWN backups · cannot be updated in this layout",
     usbCrispawnDataNeedsChoice: "This disk holds CRISPAWN backups, but its layout is not the prepared layout, so only the boot ISO cannot be updated. Choose \"Reinitialize this USB\" only if the backups may be erased.",
-    usbNtfsDirty: (drive: string | null) => `This USB's data volume (NTFS) is marked as needing repair. Windows sets this mark when, for example, the USB was unplugged without safe removal. CRISPAWN may refuse to start with it, and the Builder does not write to it. Repair it by running "chkdsk ${drive ?? "<data volume drive letter>:"} /f" in a Command Prompt opened as administrator. You can also right-click the drive in File Explorer and choose Properties > Tools > Check. Then write again. If the backups may be erased, you can choose "Reinitialize this USB" instead.`,
+    usbNtfsDirty: (drive: string | null) => `This USB's data volume (NTFS) is marked as needing repair. Windows sets this mark when, for example, the USB was unplugged without safe removal. This write would also have to fix the volume's label or folder, so the Builder waits until it is repaired. Repair it by running "chkdsk ${drive ?? "<data volume drive letter>:"} /f" in a Command Prompt opened as administrator. You can also right-click the drive in File Explorer and choose Properties > Tools > Check. Then write again. If the backups may be erased, you can choose "Reinitialize this USB" instead.`,
     safeRemove: "Safely remove", safeRemoving: "Removing…",
     safeRemovalNotice: "Press \"Safely remove\" before you unplug the USB. If you unplug it without doing so, CRISPAWN may not be able to start.",
     safeRemovalDone: "The USB can now be removed safely. Unplug it.",
@@ -169,6 +170,7 @@ export const strings = {
     usbCompleteTitle: "Bootable USB is ready", isoCompleteTitle: "ISO file is ready",
     sourceIsoVersion: "Source ISO release",
     espSettingsRemoved: (files: string) => `Removed earlier boot settings left on the USB (${files}). The settings you chose now will be used.`,
+    usbNtfsDirtyContinued: "The backup NTFS volume was not safely removed last time. CRISPAWN checks it at startup and continues. Windows may ask you to scan the drive.",
     usbProgress: {
       checkingRelease: "Checking the newest GitHub release", downloadingIso: "Getting ISO from GitHub (or reusing cached copy)", configuringIso: "Adding settings to ISO",
       checkingIso: "Checking ISO", extractingEfi: "Extracting signed boot files from ISO",

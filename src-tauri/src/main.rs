@@ -141,6 +141,8 @@ struct UsbWritten {
     /// ESP settings files from an earlier setup that would have overridden the
     /// settings embedded in the ISO; the writer removed them.
     removed_esp_settings: Vec<String>,
+    /// The data volume was marked dirty; only the boot partition was written.
+    ntfs_dirty: bool,
 }
 
 /// Pick an ISO file on this PC and verify it like `efi-extract`. None when cancelled.
@@ -312,7 +314,7 @@ async fn write_usb(app: tauri::AppHandle) -> Result<UsbWritten, String> {
             .map_err(|error| error.to_string())?
             .as_nanos();
         let report = std::env::temp_dir().join(format!("crispawn-usb-{nonce}"));
-        let removed_esp_settings = usb::install_selected(
+        let installed = usb::install_selected(
             &prepared.staged_iso,
             &prepared.efi_dir,
             &prepared.expected,
@@ -325,7 +327,8 @@ async fn write_usb(app: tauri::AppHandle) -> Result<UsbWritten, String> {
         )?;
         Ok(UsbWritten {
             release_version: prepared.version,
-            removed_esp_settings,
+            removed_esp_settings: installed.removed_esp_settings,
+            ntfs_dirty: installed.ntfs_dirty,
         })
     })
     .await
