@@ -109,15 +109,17 @@ $CrispawnDirectories = @('crispawn','perfect-backup')
 # read back after an RO remount differs from what was written (stale ntfs3 VDL).
 $UntrustedMarkerSuffix = '-NTFS_VERIFY_FAILED.json'
 $UntrustedMarkerMaxBytes = 1048576
-# The data directory holding backups\ or untrusted\: crispawn\, or the legacy perfect-backup\.
-function Get-CrispawnDataDirectory([string]$volumeRoot) {
+# crispawn\backups, or the legacy perfect-backup\backups.
+function Get-BackupsDirectory([string]$volumeRoot) {
     foreach ($name in $CrispawnDirectories) {
-        $directory = [IO.Path]::Combine($volumeRoot, $name)
-        foreach ($child in @('backups','untrusted')) {
-            if ([IO.Directory]::Exists([IO.Path]::Combine($directory, $child))) { return $directory }
-        }
+        $directory = [IO.Path]::Combine($volumeRoot, $name, 'backups')
+        if ([IO.Directory]::Exists($directory)) { return $directory }
     }
     return $null
+}
+# Markers are always in crispawn\untrusted, also beside a legacy perfect-backup\ tree.
+function Get-UntrustedDirectory([string]$volumeRoot) {
+    return [IO.Path]::Combine($volumeRoot, 'crispawn', 'untrusted')
 }
 function Get-FileSha256([string]$path) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -279,37 +281,39 @@ function Get-MarkerMatch($marker, [string]$set, [string]$archivePath) {
 # Backup sets (the entries of backups\) and the markers that make them untrusted.
 # The tree listing of backups\ is left to Get-BackupInventory, so the USB list stays fast.
 function Get-BackupTrust([string]$volumeRoot) {
-    $dataDirectory = Get-CrispawnDataDirectory $volumeRoot
+    $backups = Get-BackupsDirectory $volumeRoot
+    $untrusted = Get-UntrustedDirectory $volumeRoot
     $names = [string[]]@()
     $markers = @()
     $warnings = [Collections.Generic.List[string]]::new()
-    if ($dataDirectory) {
-        $backups = [IO.Path]::Combine($dataDirectory, 'backups')
-        if ([IO.Directory]::Exists($backups)) {
-            $names = [string[]]@([IO.Directory]::GetFileSystemEntries($backups) | ForEach-Object { [IO.Path]::GetFileName($_) })
-            [Array]::Sort($names, [StringComparer]::Ordinal)
-        }
-        $untrusted = [IO.Path]::Combine($dataDirectory, 'untrusted')
-        if ([IO.File]::Exists($untrusted)) {
-            $warnings.Add('untrusted is a file, not a folder; no marker could be read.')
-        } elseif ([IO.Directory]::Exists($untrusted)) {
-            if (([IO.DirectoryInfo]::new($untrusted)).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                $warnings.Add('untrusted is a link, not a folder; no marker was read.')
-            } else {
-                $files = [string[]]@([IO.Directory]::GetFiles($untrusted) | Where-Object {
-                    Test-MarkerFileName ([IO.Path]::GetFileName($_))
-                })
-                [Array]::Sort($files, [StringComparer]::Ordinal)
-                $markers = @($files | ForEach-Object { Read-UntrustedMarker $_ })
-            }
+    if ($backups) {
+        $names = [string[]]@([IO.Directory]::GetFileSystemEntries($backups) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+    }
+    if ([IO.File]::Exists($untrusted)) {
+        $warnings.Add('untrusted is a file, not a folder; no marker could be read.')
+    } elseif ([IO.Directory]::Exists($untrusted)) {
+        if (([IO.DirectoryInfo]::new($untrusted)).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $warnings.Add('untrusted is a link, not a folder; no marker was read.')
+        } else {
+            $files = [string[]]@([IO.Directory]::GetFiles($untrusted) | Where-Object {
+                Test-MarkerFileName ([IO.Path]::GetFileName($_))
+            })
+            [Array]::Sort($files, [StringComparer]::Ordinal)
+            $markers = @($files | ForEach-Object { Read-UntrustedMarker $_ })
         }
     }
     foreach ($marker in $markers) {
         if ($marker.warning) { $warnings.Add($marker.file + ': ' + $marker.warning) }
     }
     # Archive paths as markers write them: relative to the volume root, '/' separated.
-    # A legacy perfect-backup\ folder is only matched by session (markers never name it).
-    $prefix = if ($dataDirectory) { [IO.Path]::GetFileName($dataDirectory) + '/backups/' } else { $ArchivePrefix }
+    # Shipped markers never name a legacy perfect-backup\ folder, which therefore matches by
+    # session, or by folder name with a warning.
+    $prefix = $ArchivePrefix
+    if ($backups) {
+        $parent = $backups.Substring(0, $backups.Length - '\backups'.Length)
+        $prefix = $parent.Substring($parent.LastIndexOf('\') + 1) + '/backups/'
+    }
     $sets = @($names | ForEach-Object {
         $set = $_
         $hits = [Collections.Generic.List[string]]::new()
@@ -325,7 +329,8 @@ function Get-BackupTrust([string]$volumeRoot) {
         [ordered]@{ name = $set; untrusted = $hits.Count -gt 0; markers = [string[]]$hits.ToArray() }
     })
     return [ordered]@{
-        data_directory = $dataDirectory
+        backups_directory = $backups
+        untrusted_directory = $untrusted
         backups = $names
         backup_sets = $sets
         untrusted_backup_count = @($sets | Where-Object { $_.untrusted }).Count
@@ -337,14 +342,8 @@ function Get-BackupTrust([string]$volumeRoot) {
 # and content, so a marker that is renamed, rewritten or removed is detected.
 function Get-BackupInventory([string]$volumeRoot) {
     $trust = Get-BackupTrust $volumeRoot
-    $backups = $null
-    $untrusted = $null
-    if ($trust.data_directory) {
-        $backups = [IO.Path]::Combine($trust.data_directory, 'backups')
-        $untrusted = [IO.Path]::Combine($trust.data_directory, 'untrusted')
-    }
-    $listing = Get-TreeListing $backups $false
-    $markerListing = Get-TreeListing $untrusted $true
+    $listing = Get-TreeListing $trust.backups_directory $false
+    $markerListing = Get-TreeListing $trust.untrusted_directory $true
     return [ordered]@{
         backups = $trust.backups
         backup_count = $trust.backups.Count

@@ -855,6 +855,13 @@ mod tests {
         "../../../tests/fixtures/ntfs-verify-marker/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-NTFS_VERIFY_FAILED.json"
     );
     const ENGINE_SESSION: &str = "7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19";
+    /// A marker from a real QEMU guest backup session with an injected truncated archive
+    /// part (inject_ntfs_verify_fault=truncate_archive_part), read back and copied off the
+    /// volume with ntfscat; also from the research folder, byte for byte.
+    const GUEST_MARKER: &[u8] = include_bytes!(
+        "../../../tests/fixtures/ntfs-verify-marker/2dc40ae62ad646f0a23a1a0efdc1f43f-NTFS_VERIFY_FAILED.json"
+    );
+    const GUEST_SESSION: &str = "2dc40ae62ad646f0a23a1a0efdc1f43f";
 
     /// Mock media: a folder standing in for the NTFS volume root, with backup sets.
     fn mock_media(sets: &[&str]) -> tempfile::TempDir {
@@ -910,16 +917,68 @@ mod tests {
     }
 
     #[test]
-    fn engine_marker_fixture_is_the_published_copy() {
+    fn marker_fixtures_are_the_published_copies() {
         use sha2::{Digest, Sha256};
-        let digest: String = Sha256::digest(ENGINE_MARKER)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = |bytes: &[u8]| -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
         assert_eq!(
-            digest,
+            digest(ENGINE_MARKER),
             "7d602e35e50702f0f930d0fc77f85a8a7dca49d931808ec55f1483ea39b221c9"
         );
+        assert_eq!(
+            digest(GUEST_MARKER),
+            "e05fa435b13b242b499e6fe8f32404bfe073a2832adfb5a974c20a546d1f2829"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guest_marker_flags_only_its_archive() {
+        let archive = format!("{GUEST_SESSION}-00");
+        let unrelated = "0123456789abcdef0123456789abcdef-00";
+        let media = mock_media(&[&archive, unrelated]);
+        write_marker(media.path(), GUEST_SESSION, GUEST_MARKER);
+        let summary = summarize_fixture(media.path());
+        let marker = format!("{GUEST_SESSION}-NTFS_VERIFY_FAILED.json");
+        assert_eq!(
+            untrusted_sets(&summary),
+            [(archive.as_str(), vec![marker.as_str()])]
+        );
+        assert_eq!(summary.backup_count, 2);
+        assert_eq!(summary.untrusted_backup_count, 1);
+        assert!(
+            summary.marker_warnings.is_empty(),
+            "{:?}",
+            summary.marker_warnings
+        );
+    }
+
+    /// Markers are always in crispawn\untrusted, also when the backups are still in a
+    /// legacy perfect-backup\backups tree.
+    #[cfg(windows)]
+    #[test]
+    fn markers_beside_a_legacy_tree_are_read_from_crispawn_untrusted() {
+        let media = tempfile::tempdir().unwrap();
+        let backups = media.path().join("perfect-backup").join("backups");
+        for set in [
+            format!("{GUEST_SESSION}-00"),
+            "0123456789abcdef0123456789abcdef-00".into(),
+        ] {
+            fs::create_dir_all(backups.join(set)).unwrap();
+        }
+        fs::create_dir_all(media.path().join("crispawn").join("untrusted")).unwrap();
+        write_marker(media.path(), GUEST_SESSION, GUEST_MARKER);
+        let summary = summarize_fixture(media.path());
+        let flagged: Vec<_> = untrusted_sets(&summary)
+            .into_iter()
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        assert_eq!(flagged, [format!("{GUEST_SESSION}-00")]);
+        assert_eq!(summary.backup_count, 2);
     }
 
     fn sorted(names: impl IntoIterator<Item = String>) -> Vec<String> {
