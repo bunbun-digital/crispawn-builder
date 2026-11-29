@@ -922,37 +922,47 @@ mod tests {
         );
     }
 
+    fn sorted(names: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        names
+    }
+
     #[cfg(windows)]
     #[test]
     fn engine_marker_flags_exactly_its_session_folders() {
-        let unrelated = "0123456789abcdef0123456789abcdef-00";
-        let near_misses = [
-            format!("{ENGINE_SESSION}-00-copy"),
-            format!("{ENGINE_SESSION}-1"),
-            format!("{ENGINE_SESSION}-001"),
-            format!("x{ENGINE_SESSION}-00"),
-        ];
-        let mut sets = vec![
+        // Disk indexes of two or more digits, and a folder whose case a user renamed.
+        let flagged = [
             format!("{ENGINE_SESSION}-00"),
             format!("{ENGINE_SESSION}-01"),
-            unrelated.to_owned(),
+            format!("{ENGINE_SESSION}-001"),
+            format!("{ENGINE_SESSION}-100"),
+            format!("{}-02", ENGINE_SESSION.to_ascii_uppercase()),
         ];
-        sets.extend(near_misses.iter().cloned());
-        let media = mock_media(&sets.iter().map(String::as_str).collect::<Vec<_>>());
+        let trusted = [
+            "0123456789abcdef0123456789abcdef-00".to_owned(),
+            format!("{ENGINE_SESSION}-00-copy"),
+            format!("{ENGINE_SESSION}-1"),
+            format!("{ENGINE_SESSION}-"),
+            format!("x{ENGINE_SESSION}-00"),
+        ];
+        let sets: Vec<&str> = flagged.iter().chain(&trusted).map(String::as_str).collect();
+        let media = mock_media(&sets);
         write_marker(media.path(), ENGINE_SESSION, ENGINE_MARKER);
         let summary = summarize_fixture(media.path());
         let marker = format!("{ENGINE_SESSION}-NTFS_VERIFY_FAILED.json");
-        let expected_00 = format!("{ENGINE_SESSION}-00");
-        let expected_01 = format!("{ENGINE_SESSION}-01");
-        assert_eq!(
-            untrusted_sets(&summary),
-            [
-                (expected_00.as_str(), vec![marker.as_str()]),
-                (expected_01.as_str(), vec![marker.as_str()]),
-            ]
+        let untrusted = untrusted_sets(&summary);
+        assert!(
+            untrusted
+                .iter()
+                .all(|(_, markers)| *markers == [marker.as_str()])
         );
-        assert_eq!(summary.backup_count, 7);
-        assert_eq!(summary.untrusted_backup_count, 2);
+        assert_eq!(
+            sorted(untrusted.iter().map(|(name, _)| name.to_string())),
+            sorted(flagged.iter().cloned())
+        );
+        assert_eq!(summary.backup_count, 10);
+        assert_eq!(summary.untrusted_backup_count, 5);
         assert!(
             summary.marker_warnings.is_empty(),
             "{:?}",
@@ -977,15 +987,24 @@ mod tests {
     fn contract_matching_rules() {
         let restored = "0123456789abcdef0123456789abcdef";
         let writer = "aaaabbbbccccddddeeeeffff00001111";
-        let listed = "11112222333344445555666677778888";
+        let listed = "abcdef0123456789abcdef0123456789";
+        let loose_writer = "44445555666677778888999900001111";
         let loose = "22223333444455556666777788889999";
         let broken = "99990000aaaabbbbccccddddeeeeffff";
         let other_kind = "3333444455556666777788889999aaaa";
         let trusted = "fedcba9876543210fedcba9876543210";
-        let sets: Vec<String> = [restored, listed, loose, broken, other_kind, trusted]
+        let renamed_marker = "5555666677778888999900001111aaaa";
+        let mut sets: Vec<String> = [restored, loose, broken, other_kind, trusted, renamed_marker]
             .iter()
             .flat_map(|session| [format!("{session}-00"), format!("{session}-01")])
             .collect();
+        // The listed folder was renamed to uppercase on Windows; its sibling keeps its case.
+        let renamed = format!("{}-01", listed.to_ascii_uppercase());
+        sets.extend([
+            format!("{listed}-00"),
+            renamed.clone(),
+            format!("{loose}-02"),
+        ]);
         let media = mock_media(&sets.iter().map(String::as_str).collect::<Vec<_>>());
         // A restore-style marker (empty archives) whose session id is a backup set's id:
         // the session_id rule flags that set.
@@ -994,24 +1013,23 @@ mod tests {
             restored,
             &contract_marker(restored, &[], |_| {}),
         );
-        // A marker naming only another session's archive folder flags exactly that folder.
+        // A marker naming only another session's archive folder flags exactly that folder,
+        // compared without ASCII case.
         let archive = format!("crispawn/backups/{listed}-01");
         write_marker(
             media.path(),
             writer,
             &contract_marker(writer, &[&archive], |_| {}),
         );
-        // Only the exact relative path counts; the bare folder and "backups/<folder>" do not.
-        let bare = format!("{loose}-00");
-        let partial = format!("backups/{loose}-01");
+        // Entries with another prefix (another backup_directory, a bare folder name, or
+        // "backups/<folder>") still flag a folder of that name, with a warning.
+        let custom = format!("data/crispawn-backups/{loose}-00");
+        let bare = format!("{loose}-01");
+        let partial = format!("backups/{loose}-02");
         write_marker(
             media.path(),
-            "44445555666677778888999900001111",
-            &contract_marker(
-                "44445555666677778888999900001111",
-                &[&bare, &partial],
-                |_| {},
-            ),
+            loose_writer,
+            &contract_marker(loose_writer, &[&custom, &bare, &partial], |_| {}),
         );
         // An unparseable marker still makes its file-name session untrusted.
         write_marker(
@@ -1028,6 +1046,19 @@ mod tests {
                 marker["schema_version"] = json!(2);
             }),
         );
+        // A marker file whose name was renamed in case is still read.
+        fs::write(
+            media
+                .path()
+                .join("crispawn")
+                .join("untrusted")
+                .join(format!(
+                    "{}-ntfs_verify_failed.JSON",
+                    renamed_marker.to_ascii_uppercase()
+                )),
+            contract_marker(renamed_marker, &[], |_| {}),
+        )
+        .unwrap();
         // Other files in the folder are ignored.
         fs::write(
             media
@@ -1039,38 +1070,52 @@ mod tests {
         )
         .unwrap();
         let summary = summarize_fixture(media.path());
-        let flagged: Vec<_> = untrusted_sets(&summary)
-            .into_iter()
-            .map(|(name, _)| name.to_owned())
-            .collect();
+        let flagged = sorted(
+            untrusted_sets(&summary)
+                .into_iter()
+                .map(|(name, _)| name.to_owned()),
+        );
         assert_eq!(
             flagged,
-            [
+            sorted([
                 format!("{restored}-00"),
                 format!("{restored}-01"),
-                format!("{listed}-01"),
+                renamed,
+                format!("{loose}-00"),
+                format!("{loose}-01"),
+                format!("{loose}-02"),
                 format!("{other_kind}-00"),
                 format!("{other_kind}-01"),
                 format!("{broken}-00"),
                 format!("{broken}-01"),
-            ]
+                format!("{renamed_marker}-00"),
+                format!("{renamed_marker}-01"),
+            ])
         );
-        assert_eq!(summary.untrusted_backup_count, 7);
-        assert_eq!(
-            summary.marker_warnings.len(),
-            2,
-            "{:?}",
-            summary.marker_warnings
-        );
-        assert!(
-            summary.marker_warnings[0]
-                .starts_with(&format!("{other_kind}-NTFS_VERIFY_FAILED.json: "))
-        );
-        assert!(summary.marker_warnings[0].contains("kind is not crispawn.ntfs_verify_failed"));
-        assert!(summary.marker_warnings[0].contains("schema_version is not 1"));
-        assert!(
-            summary.marker_warnings[1].starts_with(&format!("{broken}-NTFS_VERIFY_FAILED.json: "))
-        );
+        assert_eq!(summary.untrusted_backup_count, 12);
+        let warnings = &summary.marker_warnings;
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
+        let warned = |marker: &str, text: &str| {
+            warnings.iter().any(|warning| {
+                warning.starts_with(&format!("{marker}-NTFS_VERIFY_FAILED.json: "))
+                    && warning.contains(text)
+            })
+        };
+        assert!(warned(
+            other_kind,
+            "kind is not crispawn.ntfs_verify_failed"
+        ));
+        assert!(warned(other_kind, "schema_version is not 1"));
+        assert!(warned(broken, "it could not be read"));
+        for entry in [&custom, &bare, &partial] {
+            assert!(
+                warned(
+                    loose_writer,
+                    &format!("archives entry {entry} does not start with crispawn/backups/")
+                ),
+                "{entry}: {warnings:?}"
+            );
+        }
     }
 
     #[cfg(windows)]

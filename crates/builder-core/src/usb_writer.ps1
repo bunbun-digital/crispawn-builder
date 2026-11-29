@@ -164,11 +164,25 @@ function Get-TreeListing([string]$root, [bool]$hashFiles) {
 }
 # Marker contract, schema 1 (CRISPAWN engine ntfs_verify::marker_bytes). A session id is
 # 32 lowercase hex characters. A backup session writes one archive folder per disk,
-# <backup_directory>/<session_id>-<NN> with a two-digit disk index; archives entries
-# are those folders relative to the volume root, with '/' separators.
+# <backup_directory>/<session_id>-<NN> with a zero-based disk index of two or more digits;
+# archives entries are those folders relative to the volume root, with '/' separators.
+# An untrusted flag is a warning, not a block: whenever a match is uncertain, the set is
+# flagged. Names are compared case-insensitively in ASCII only, because NTFS on Windows
+# lets a user rename a folder's case.
+# TODO: also read crispawn\sessions\<session_id>.json disks[].archive once a release needs
+# archive folders that do not follow <session_id>-<NN>.
 $MarkerKind = 'crispawn.ntfs_verify_failed'
 $SessionIdPattern = '^[0-9a-f]{32}$'
-$SessionFolderPattern = '^([0-9a-f]{32})-[0-9]{2}$'
+$SessionFolderPattern = '^([0-9a-f]{32})-[0-9]{2,}$'
+$ArchivePrefix = 'crispawn/backups/'
+# Lowercases A-Z only, so no other character can compare equal to an ASCII one.
+function Get-AsciiFolded([string]$value) {
+    return [regex]::Replace($value, '[A-Z]', { param($m) $m.Value.ToLowerInvariant() })
+}
+function Test-MarkerFileName([string]$name) {
+    return $name.Length -gt $UntrustedMarkerSuffix.Length -and
+        (Get-AsciiFolded $name).EndsWith((Get-AsciiFolded $UntrustedMarkerSuffix), [StringComparison]::Ordinal)
+}
 function Get-JsonField($object, [string]$name) {
     $field = $object.PSObject.Properties[$name]
     if ($field) { return ,$field.Value }
@@ -183,13 +197,14 @@ function Test-ArchivePath([string]$archive) {
 }
 # One marker. Whatever it names is kept even when another field is wrong, and the session
 # id in its file name always counts, also when the file cannot be parsed. Any departure
-# from the contract is reported as a warning; it never makes a set trusted.
+# from the contract is reported as a warning; it never makes a set trusted. Session ids
+# are kept ASCII-lowercased for matching.
 function Read-UntrustedMarker([string]$path) {
     $name = [IO.Path]::GetFileName($path)
     $sessions = [Collections.Generic.List[string]]::new()
     $archives = [Collections.Generic.List[string]]::new()
     $issues = [Collections.Generic.List[string]]::new()
-    $fileSession = $name.Substring(0, $name.Length - $UntrustedMarkerSuffix.Length)
+    $fileSession = Get-AsciiFolded $name.Substring(0, $name.Length - $UntrustedMarkerSuffix.Length)
     if ($fileSession -cmatch $SessionIdPattern) { $sessions.Add($fileSession) }
     else { $issues.Add('the file name does not start with a session id') }
     $failureCount = $null
@@ -199,11 +214,13 @@ function Read-UntrustedMarker([string]$path) {
         $marker = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($null -eq $marker -or $marker -isnot [Management.Automation.PSCustomObject]) { throw 'it is not a JSON object' }
         $session = Get-JsonField $marker 'session_id'
-        if ($session -isnot [string] -or $session -cnotmatch $SessionIdPattern) {
-            $issues.Add('session_id is not 32 lowercase hex characters')
+        $folded = if ($session -is [string]) { Get-AsciiFolded $session } else { $null }
+        if ($folded -cnotmatch $SessionIdPattern) {
+            $issues.Add('session_id is not 32 hexadecimal characters')
         } else {
-            if (!$sessions.Contains($session)) { $sessions.Add($session) }
-            if ($session -cne $fileSession) { $issues.Add('session_id differs from the file name') }
+            if (!$sessions.Contains($folded)) { $sessions.Add($folded) }
+            if ($session -cne $folded) { $issues.Add('session_id is not lowercase') }
+            if ($folded -cne $fileSession) { $issues.Add('session_id differs from the file name') }
         }
         $listed = Get-JsonField $marker 'archives'
         if ($listed -isnot [Array]) { $issues.Add('archives is not a list') }
@@ -240,12 +257,24 @@ function Read-UntrustedMarker([string]$path) {
         warning = if ($issues.Count) { 'The marker does not follow the contract: ' + ($issues -join '; ') + '.' } else { $null }
     }
 }
-# A set is untrusted when a marker lists its folder path exactly, or when its folder is
-# <session_id>-<NN> for a session a marker names. Comparisons are exact (ordinal).
-function Test-MarkerNamesSet($marker, [string]$set, [string]$archivePath) {
-    if ($marker.archives -ccontains $archivePath) { return $true }
-    $folder = [regex]::Match($set, $SessionFolderPattern)
-    return $folder.Success -and ($marker.session_ids -ccontains $folder.Groups[1].Value)
+# How a marker names a set, or $null:
+# - 'archive': archives lists the set's path (crispawn/backups/<folder>);
+# - 'session': the folder is <session_id>-<NN> for a session the marker names;
+# - 'prefix': an archives entry whose last component is the folder name, under another
+#   prefix. Such a folder is flagged too, with a warning.
+function Get-MarkerMatch($marker, [string]$set, [string]$archivePath) {
+    $setKey = Get-AsciiFolded $set
+    $pathKey = Get-AsciiFolded $archivePath
+    $otherPrefix = $null
+    foreach ($archive in $marker.archives) {
+        $key = Get-AsciiFolded $archive
+        if ($key -ceq $pathKey) { return @{ kind = 'archive' } }
+        if (!$otherPrefix -and $key.Substring($key.LastIndexOf('/') + 1) -ceq $setKey) { $otherPrefix = $archive }
+    }
+    $folder = [regex]::Match($setKey, $SessionFolderPattern)
+    if ($folder.Success -and ($marker.session_ids -ccontains $folder.Groups[1].Value)) { return @{ kind = 'session' } }
+    if ($otherPrefix) { return @{ kind = 'prefix'; entry = $otherPrefix } }
+    return $null
 }
 # Backup sets (the entries of backups\) and the markers that make them untrusted.
 # The tree listing of backups\ is left to Get-BackupInventory, so the USB list stays fast.
@@ -268,7 +297,7 @@ function Get-BackupTrust([string]$volumeRoot) {
                 $warnings.Add('untrusted is a link, not a folder; no marker was read.')
             } else {
                 $files = [string[]]@([IO.Directory]::GetFiles($untrusted) | Where-Object {
-                    $_.EndsWith($UntrustedMarkerSuffix, [StringComparison]::Ordinal)
+                    Test-MarkerFileName ([IO.Path]::GetFileName($_))
                 })
                 [Array]::Sort($files, [StringComparer]::Ordinal)
                 $markers = @($files | ForEach-Object { Read-UntrustedMarker $_ })
@@ -279,11 +308,21 @@ function Get-BackupTrust([string]$volumeRoot) {
         if ($marker.warning) { $warnings.Add($marker.file + ': ' + $marker.warning) }
     }
     # Archive paths as markers write them: relative to the volume root, '/' separated.
-    $prefix = if ($dataDirectory) { [IO.Path]::GetFileName($dataDirectory) + '/backups/' } else { '' }
+    # A legacy perfect-backup\ folder is only matched by session (markers never name it).
+    $prefix = if ($dataDirectory) { [IO.Path]::GetFileName($dataDirectory) + '/backups/' } else { $ArchivePrefix }
     $sets = @($names | ForEach-Object {
         $set = $_
-        $hits = [string[]]@($markers | Where-Object { Test-MarkerNamesSet $_ $set ($prefix + $set) } | ForEach-Object { $_.file })
-        [ordered]@{ name = $set; untrusted = $hits.Count -gt 0; markers = $hits }
+        $hits = [Collections.Generic.List[string]]::new()
+        foreach ($marker in $markers) {
+            $match = Get-MarkerMatch $marker $set ($prefix + $set)
+            if (!$match) { continue }
+            $hits.Add($marker.file)
+            if ($match.kind -ceq 'prefix') {
+                $warnings.Add($marker.file + ': archives entry ' + $match.entry + ' does not start with ' + $prefix +
+                    '; it is matched to the backup folder ' + $set + ' by its name.')
+            }
+        }
+        [ordered]@{ name = $set; untrusted = $hits.Count -gt 0; markers = [string[]]$hits.ToArray() }
     })
     return [ordered]@{
         data_directory = $dataDirectory
