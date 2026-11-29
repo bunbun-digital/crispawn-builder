@@ -330,6 +330,105 @@ ConvertTo-DataSummaryJson $state.volume
     serde_json::from_slice(&result.stdout).map_err(|_| "Invalid USB data summary".into())
 }
 
+/// The result of asking Windows to eject a USB disk, like Safely Remove Hardware.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EjectOutcome {
+    pub ejected: bool,
+    /// The PNP_VETO_TYPE name when Windows refused, such as "OutstandingOpen".
+    pub veto_type: Option<String>,
+    /// What holds the disk, when Windows names it (a device or a program).
+    pub veto_name: Option<String>,
+}
+
+/// Ejects the disk through the Configuration Manager (CM_Request_Device_Eject), from the
+/// disk's device node up to the first removable ancestor. Needs no administrator rights.
+/// Windows flushes and dismounts every volume first, and refuses while one is open.
+const EJECT: &str = r#"
+$disk = Get-Disk -Number ([int]$target.number) -ErrorAction Stop
+if ($disk.BusType -ne 'USB' -or [string]$disk.UniqueId -cne [string]$target.unique_id -or
+    [string]$disk.SerialNumber -cne [string]$target.serial_number -or [UInt64]$disk.Size -ne [UInt64]$target.size_bytes) {
+    throw 'USB_EJECT_IDENTITY: The USB disk changed. Refresh the USB list.'
+}
+$drives = @(Get-CimInstance -ClassName Win32_DiskDrive -Filter ('Index=' + [int]$disk.Number) -ErrorAction Stop)
+if ($drives.Count -ne 1 -or !$drives[0].PNPDeviceID) { throw 'USB_EJECT_DEVICE: The USB device could not be found.' }
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CrispawnEject {
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    static extern int CM_Locate_DevNodeW(out uint devInst, string deviceId, uint flags);
+    [DllImport("cfgmgr32.dll")]
+    static extern int CM_Get_Parent(out uint parent, uint devInst, uint flags);
+    [DllImport("cfgmgr32.dll")]
+    static extern int CM_Get_DevNode_Registry_PropertyW(uint devInst, uint property, out uint type, out uint value, ref uint length, uint flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    static extern int CM_Request_Device_EjectW(uint devInst, out int vetoType, StringBuilder vetoName, uint nameLength, uint flags);
+    const uint CM_DRP_CAPABILITIES = 0x10;
+    const uint CM_DEVCAP_REMOVABLE = 0x4;
+    static readonly string[] Vetoes = { "Unknown", "LegacyDevice", "PendingClose", "WindowsApp", "WindowsService",
+        "OutstandingOpen", "Device", "Driver", "IllegalDeviceRequest", "InsufficientPower", "NonDisableable",
+        "LegacyDriver", "InsufficientRights", "AlreadyRemoved" };
+    // { ejected, vetoType, vetoName }
+    public static string[] Eject(string deviceId) {
+        uint node;
+        int status = CM_Locate_DevNodeW(out node, deviceId, 0);
+        if (status != 0) { throw new InvalidOperationException("USB_EJECT_DEVICE: CM_Locate_DevNode failed (" + status + ")."); }
+        for (int depth = 0; depth < 4; depth++) {
+            uint type, capabilities = 0, length = 4;
+            if (CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_CAPABILITIES, out type, out capabilities, ref length, 0) == 0 &&
+                (capabilities & CM_DEVCAP_REMOVABLE) != 0) {
+                int veto;
+                StringBuilder name = new StringBuilder(512);
+                status = CM_Request_Device_EjectW(node, out veto, name, (uint)name.Capacity, 0);
+                if (status == 0 && veto == 0) { return new string[] { "true", null, null }; }
+                string vetoType = veto >= 0 && veto < Vetoes.Length ? Vetoes[veto] : "Unknown";
+                return new string[] { "false", vetoType, name.Length > 0 ? name.ToString() : null };
+            }
+            uint parent;
+            if (CM_Get_Parent(out parent, node, 0) != 0) { break; }
+            node = parent;
+        }
+        throw new InvalidOperationException("USB_EJECT_DEVICE: Windows does not report this USB disk as removable.");
+    }
+}
+'@
+$result = [CrispawnEject]::Eject([string]$drives[0].PNPDeviceID)
+[pscustomobject]@{ ejected = $result[0] -eq 'true'; vetoType = $result[1]; vetoName = $result[2] } |
+    ConvertTo-Json -Compress | ConvertTo-AsciiJson
+"#;
+
+/// Ejects the USB disk like Safely Remove Hardware. Fails when the disk changed since it
+/// was listed; reports a refusal (an open file or Explorer window) as `ejected: false`.
+pub fn eject_usb(disk: &UsbDisk) -> Result<EjectOutcome, String> {
+    if !cfg!(windows) {
+        return Err("USB ejection requires Windows".into());
+    }
+    let identity = serde_json::to_string(&json!({
+        "number": disk.disk_number,
+        "unique_id": disk.unique_id,
+        "serial_number": disk.serial_number,
+        "size_bytes": disk.size_bytes,
+    }))
+    .map_err(|e| e.to_string())?;
+    let script = format!(
+        "{INSPECT}\n$target = '{}' | ConvertFrom-Json\n{EJECT}",
+        identity.replace('\'', "''")
+    );
+    let result = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(format!(
+            "Could not eject the USB disk: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&result.stdout).map_err(|_| "Invalid USB eject result".into())
+}
+
 fn ordinary_windows_path(path: &Path) -> Result<std::path::PathBuf, String> {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\") {
@@ -706,6 +805,7 @@ fn read_progress(path: &Path) -> Option<UsbProgress> {
                 | "verifyingIso"
                 | "writingBoot"
                 | "verifyingFinal"
+                | "closingVolumes"
                 | "complete"
         )
     {
@@ -1209,6 +1309,56 @@ mod tests {
         assert!(script.contains("function Get-BackupInventory"));
         assert!(script.contains("-NTFS_VERIFY_FAILED.json"));
         assert!(script.trim_end().ends_with("# END backup-inventory"));
+    }
+
+    /// The C# that dismounts volumes (writer) and ejects the disk (GUI) compiles. It is only
+    /// compiled here, never called: calling it would touch a real volume or device.
+    #[test]
+    #[cfg(windows)]
+    fn removal_native_code_compiles() {
+        fn type_definition(script: &str) -> &str {
+            const OPEN: &str = "Add-Type -TypeDefinition @'";
+            let start = script.find(OPEN).expect("Add-Type here-string") + OPEN.len();
+            let end = script[start..].find("\n'@").expect("here-string end") + start;
+            &script[start..end]
+        }
+        for (name, script) in [("CrispawnVolume", HELPER), ("CrispawnEject", EJECT)] {
+            let source = type_definition(script).replace('\'', "''");
+            let check = format!(
+                "$ErrorActionPreference = 'Stop'\nAdd-Type -TypeDefinition '{source}'\n\
+                 if (!('{name}' -as [type])) {{ throw 'missing type' }}"
+            );
+            let output = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &check])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{name} does not compile: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn eject_checks_the_disk_identity_before_ejecting() {
+        let identity = EJECT.find("USB_EJECT_IDENTITY").unwrap();
+        let eject = EJECT.find("[CrispawnEject]::Eject(").unwrap();
+        assert!(identity < eject);
+        for field in [
+            "unique_id",
+            "serial_number",
+            "size_bytes",
+            "BusType -ne 'USB'",
+        ] {
+            assert!(EJECT[..identity].contains(field), "{field}");
+        }
+        let outcome: EjectOutcome = serde_json::from_str(
+            r#"{"ejected":false,"vetoType":"OutstandingOpen","vetoName":"explorer.exe"}"#,
+        )
+        .unwrap();
+        assert_eq!(outcome.veto_type.as_deref(), Some("OutstandingOpen"));
+        assert!(!outcome.ejected);
     }
 
     #[test]
