@@ -19,7 +19,7 @@ const MIN_USB_BYTES: u64 = 512 * 1024 * 1024;
 /// Byte-exact copy of the published grub.cfg.template; the writer fills in both UUIDs.
 const GRUB_FALLBACK_TEMPLATE: &str = include_str!("../assets/grub-fallback-v1.cfg.template");
 /// The release capability that declares the fallback layout.
-/// TODO: placeholder until CRISPAWN publishes the capability name.
+/// Named by CRISPAWN (contract grub-fallback v1); listed in `capabilities` of release-capabilities.json.
 pub const GRUB_FALLBACK_CAPABILITY: &str = "boot.grub_fallback_v1";
 
 /// The grub.cfg template to send to the writer: the fallback layout when the ISO declares

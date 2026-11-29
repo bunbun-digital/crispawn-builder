@@ -534,4 +534,32 @@ mod tests {
             json!({"probe_interval_ms": 500, "console_shell": true})
         );
     }
+
+    /// Contract grub-fallback v1: the capability is a string in `$.capabilities` of
+    /// etc/perfect-backup/release-capabilities.json inside /boot/initrd.
+    #[test]
+    fn grub_fallback_capability_is_read_from_the_contract_path() {
+        let document = json!({
+            "kind": "crispawn.release_capabilities",
+            "schema_version": 1,
+            "release_id": "0.1.0-alpha.5-rc.3-grubfb",
+            "architecture": "x86_64",
+            "kernel_build": "6.12.117+deb13-amd64",
+            "live_config_versions": [1, 2],
+            "capabilities": ["boot.grub_fallback_v1", "completion.poweroff", "destination.usb_disk"],
+        });
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let archive = Archive::for_test(&[(CAPABILITIES, &bytes)]);
+        let (_, capabilities) = release_capabilities(&archive).unwrap();
+        assert!(
+            capabilities
+                .unwrap()
+                .contains(crate::usb::GRUB_FALLBACK_CAPABILITY)
+        );
+        assert_eq!(
+            crate::usb::GRUB_FALLBACK_CAPABILITY,
+            "boot.grub_fallback_v1"
+        );
+        assert_eq!(CAPABILITIES, "etc/perfect-backup/release-capabilities.json");
+    }
 }
