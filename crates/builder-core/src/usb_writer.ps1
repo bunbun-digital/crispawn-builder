@@ -162,58 +162,74 @@ function Get-TreeListing([string]$root, [bool]$hashFiles) {
     } finally { $sha.Dispose() }
     return [ordered]@{ entry_count = $sorted.Count; bytes = $bytes; sha256 = $digest }
 }
-# 'crispawn/backups/<set>[/...]', 'backups/<set>' or '<set>' names the backup set <set>.
-function Get-ArchiveSetName([string]$archive) {
-    $parts = @($archive.Replace('\','/').Split('/') | Where-Object { $_ -and $_ -ne '.' })
-    for ($index = 0; $index -lt $parts.Count - 1; $index++) {
-        if ($parts[$index] -ieq 'backups') { return $parts[$index + 1] }
-    }
-    if ($parts.Count -gt 0) { return $parts[$parts.Count - 1] }
-    return $null
-}
+# Marker contract, schema 1 (CRISPAWN engine ntfs_verify::marker_bytes). A session id is
+# 32 lowercase hex characters. A backup session writes one archive folder per disk,
+# <backup_directory>/<session_id>-<NN> with a two-digit disk index; archives entries
+# are those folders relative to the volume root, with '/' separators.
+$MarkerKind = 'crispawn.ntfs_verify_failed'
+$SessionIdPattern = '^[0-9a-f]{32}$'
+$SessionFolderPattern = '^([0-9a-f]{32})-[0-9]{2}$'
 function Get-JsonField($object, [string]$name) {
     $field = $object.PSObject.Properties[$name]
     if ($field) { return ,$field.Value }
     return $null
 }
-# One marker. A marker that cannot be read or does not follow schema 1 still names its
-# session in the file name, so the sets of that session count as untrusted, with a warning.
+function Test-IntegerValue($value) { return $value -is [int] -or $value -is [long] }
+# Relative to the volume root: no leading or trailing '/', and no empty, '.' or '..' part.
+function Test-ArchivePath([string]$archive) {
+    if (!$archive -or $archive.StartsWith('/') -or $archive.EndsWith('/')) { return $false }
+    foreach ($part in $archive.Split('/')) { if (!$part -or $part -eq '.' -or $part -eq '..') { return $false } }
+    return $true
+}
+# One marker. Whatever it names is kept even when another field is wrong, and the session
+# id in its file name always counts, also when the file cannot be parsed. Any departure
+# from the contract is reported as a warning; it never makes a set trusted.
 function Read-UntrustedMarker([string]$path) {
     $name = [IO.Path]::GetFileName($path)
     $sessions = [Collections.Generic.List[string]]::new()
     $archives = [Collections.Generic.List[string]]::new()
+    $issues = [Collections.Generic.List[string]]::new()
     $fileSession = $name.Substring(0, $name.Length - $UntrustedMarkerSuffix.Length)
-    if ($fileSession) { $sessions.Add($fileSession) }
-    $warning = $null
+    if ($fileSession -cmatch $SessionIdPattern) { $sessions.Add($fileSession) }
+    else { $issues.Add('the file name does not start with a session id') }
     $failureCount = $null
     $filesChecked = $null
     try {
-        if (([IO.FileInfo]::new($path)).Length -gt $UntrustedMarkerMaxBytes) { throw 'the file is too large' }
+        if (([IO.FileInfo]::new($path)).Length -gt $UntrustedMarkerMaxBytes) { throw 'the file is larger than 1 MiB' }
         $marker = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($null -eq $marker -or $marker -isnot [Management.Automation.PSCustomObject]) { throw 'it is not a JSON object' }
-        $schema = Get-JsonField $marker 'schema'
-        if (!(($schema -is [int] -or $schema -is [long]) -and $schema -eq 1)) { throw 'schema is not 1' }
         $session = Get-JsonField $marker 'session_id'
-        if ($session -isnot [string] -or !$session) { throw 'session_id is missing' }
-        if (!$sessions.Contains($session)) { $sessions.Add($session) }
-        $listed = Get-JsonField $marker 'archives'
-        if ($listed -isnot [Array]) { throw 'archives is not a list' }
-        foreach ($archive in $listed) {
-            if ($archive -isnot [string] -or !$archive) { throw 'archives holds a value that is not a folder name' }
-            $set = Get-ArchiveSetName $archive
-            if ($set -and !$archives.Contains($set)) { $archives.Add($set) }
+        if ($session -isnot [string] -or $session -cnotmatch $SessionIdPattern) {
+            $issues.Add('session_id is not 32 lowercase hex characters')
+        } else {
+            if (!$sessions.Contains($session)) { $sessions.Add($session) }
+            if ($session -cne $fileSession) { $issues.Add('session_id differs from the file name') }
         }
+        $listed = Get-JsonField $marker 'archives'
+        if ($listed -isnot [Array]) { $issues.Add('archives is not a list') }
+        else {
+            foreach ($archive in $listed) {
+                if ($archive -isnot [string] -or !(Test-ArchivePath $archive)) {
+                    $issues.Add('archives holds an entry that is not a relative folder path')
+                } elseif (!$archives.Contains($archive)) { $archives.Add($archive) }
+            }
+        }
+        $schema = Get-JsonField $marker 'schema_version'
+        if (!((Test-IntegerValue $schema) -and $schema -eq 1)) { $issues.Add('schema_version is not 1') }
+        if ((Get-JsonField $marker 'kind') -cne $MarkerKind) { $issues.Add('kind is not ' + $MarkerKind) }
+        $created = Get-JsonField $marker 'created_unix_ms'
+        if ($created -isnot [string] -or $created -cnotmatch '^[0-9]+$') { $issues.Add('created_unix_ms is not a decimal string') }
         $failures = Get-JsonField $marker 'failures'
-        if ($failures -isnot [Array]) { throw 'failures is not a list' }
-        $failureCount = $failures.Count
+        if ($failures -isnot [Array] -or @($failures | Where-Object { $_ -isnot [string] }).Count -gt 0) {
+            $issues.Add('failures is not a list of strings')
+        } else { $failureCount = $failures.Count }
         $checked = Get-JsonField $marker 'files_checked'
-        if (!($checked -is [int] -or $checked -is [long])) { throw 'files_checked is not a number' }
-        $filesChecked = [long]$checked
-        if ($fileSession -cne $session) { $warning = 'session_id differs from the file name.' }
+        if ((Test-IntegerValue $checked) -and $checked -ge 0) { $filesChecked = [long]$checked }
+        else { $issues.Add('files_checked is not a count') }
     } catch {
         $reason = [string]$_.Exception.Message
         if ($reason.Length -gt 160) { $reason = $reason.Substring(0, 160) + '...' }
-        $warning = 'The marker could not be read (' + $reason + ').'
+        $issues.Add('it could not be read (' + $reason + ')')
     }
     return [ordered]@{
         file = $name
@@ -221,15 +237,15 @@ function Read-UntrustedMarker([string]$path) {
         archives = [string[]]$archives.ToArray()
         failure_count = $failureCount
         files_checked = $filesChecked
-        warning = $warning
+        warning = if ($issues.Count) { 'The marker does not follow the contract: ' + ($issues -join '; ') + '.' } else { $null }
     }
 }
-function Test-MarkerNamesSet($marker, [string]$set) {
-    foreach ($archive in $marker.archives) { if ($set -ieq $archive) { return $true } }
-    foreach ($session in $marker.session_ids) {
-        if ($set -ieq $session -or $set.StartsWith($session + '-', [StringComparison]::OrdinalIgnoreCase)) { return $true }
-    }
-    return $false
+# A set is untrusted when a marker lists its folder path exactly, or when its folder is
+# <session_id>-<NN> for a session a marker names. Comparisons are exact (ordinal).
+function Test-MarkerNamesSet($marker, [string]$set, [string]$archivePath) {
+    if ($marker.archives -ccontains $archivePath) { return $true }
+    $folder = [regex]::Match($set, $SessionFolderPattern)
+    return $folder.Success -and ($marker.session_ids -ccontains $folder.Groups[1].Value)
 }
 # Backup sets (the entries of backups\) and the markers that make them untrusted.
 # The tree listing of backups\ is left to Get-BackupInventory, so the USB list stays fast.
@@ -252,7 +268,7 @@ function Get-BackupTrust([string]$volumeRoot) {
                 $warnings.Add('untrusted is a link, not a folder; no marker was read.')
             } else {
                 $files = [string[]]@([IO.Directory]::GetFiles($untrusted) | Where-Object {
-                    $_.EndsWith($UntrustedMarkerSuffix, [StringComparison]::OrdinalIgnoreCase)
+                    $_.EndsWith($UntrustedMarkerSuffix, [StringComparison]::Ordinal)
                 })
                 [Array]::Sort($files, [StringComparer]::Ordinal)
                 $markers = @($files | ForEach-Object { Read-UntrustedMarker $_ })
@@ -262,9 +278,11 @@ function Get-BackupTrust([string]$volumeRoot) {
     foreach ($marker in $markers) {
         if ($marker.warning) { $warnings.Add($marker.file + ': ' + $marker.warning) }
     }
+    # Archive paths as markers write them: relative to the volume root, '/' separated.
+    $prefix = if ($dataDirectory) { [IO.Path]::GetFileName($dataDirectory) + '/backups/' } else { '' }
     $sets = @($names | ForEach-Object {
         $set = $_
-        $hits = [string[]]@($markers | Where-Object { Test-MarkerNamesSet $_ $set } | ForEach-Object { $_.file })
+        $hits = [string[]]@($markers | Where-Object { Test-MarkerNamesSet $_ $set ($prefix + $set) } | ForEach-Object { $_.file })
         [ordered]@{ name = $set; untrusted = $hits.Count -gt 0; markers = $hits }
     })
     return [ordered]@{

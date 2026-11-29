@@ -849,70 +849,227 @@ mod tests {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn data_summary_marks_untrusted_backup_sets() {
+    /// The marker the CRISPAWN engine's own serializer writes (contract schema 1), copied
+    /// byte for byte from the ntfs3-vdl-marker-contract research folder.
+    const ENGINE_MARKER: &[u8] = include_bytes!(
+        "../../../tests/fixtures/ntfs-verify-marker/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-NTFS_VERIFY_FAILED.json"
+    );
+    const ENGINE_SESSION: &str = "7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19";
+
+    /// Mock media: a folder standing in for the NTFS volume root, with backup sets.
+    fn mock_media(sets: &[&str]) -> tempfile::TempDir {
         let media = tempfile::tempdir().unwrap();
         let backups = media.path().join("crispawn").join("backups");
-        let untrusted = media.path().join("crispawn").join("untrusted");
-        let marked = "0123456789abcdef0123456789abcdef";
-        for set in [
-            format!("{marked}-00"),
-            "fedcba9876543210fedcba9876543210-00".into(),
-            "11112222333344445555666677778888-00".into(),
-            "99990000aaaabbbbccccddddeeeeffff-00".into(),
-        ] {
-            fs::create_dir_all(backups.join(&set).join("data")).unwrap();
-            fs::write(
-                backups.join(&set).join("data").join("data-000000.pbk"),
-                b"part",
-            )
-            .unwrap();
+        for set in sets {
+            let data = backups.join(set).join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(data.join("data-000000.pbk"), b"part").unwrap();
         }
-        fs::create_dir_all(&untrusted).unwrap();
+        fs::create_dir_all(media.path().join("crispawn").join("untrusted")).unwrap();
+        media
+    }
+
+    fn write_marker(media: &Path, session: &str, contents: &[u8]) {
+        let name = format!("{session}-NTFS_VERIFY_FAILED.json");
         fs::write(
-            untrusted.join(format!("{marked}-NTFS_VERIFY_FAILED.json")),
-            format!(r#"{{"schema":1,"session_id":"{marked}","archives":["crispawn/backups/{marked}-00"],"failures":[{{"path":"data/data-000000.pbk"}}],"files_checked":4}}"#),
+            media.join("crispawn").join("untrusted").join(name),
+            contents,
         )
         .unwrap();
-        // This session wrote no set of its own name; it names another session's folder.
+    }
+
+    /// A schema 1 marker in the contract's form, with one field changed by `edit`.
+    fn contract_marker(session: &str, archives: &[&str], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut marker = json!({
+            "archives": archives,
+            "created_unix_ms": "1795800000000",
+            "failures": ["crispawn/logs/x/events-000000.jsonl: last 4 KiB differ (zero tail?)"],
+            "files_checked": 3,
+            "kind": "crispawn.ntfs_verify_failed",
+            "schema_version": 1,
+            "session_id": session,
+        });
+        edit(&mut marker);
+        let mut bytes = serde_json::to_vec(&marker).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn untrusted_sets(summary: &DataSummary) -> Vec<(&str, Vec<&str>)> {
+        summary
+            .backup_sets
+            .iter()
+            .filter(|set| set.untrusted)
+            .map(|set| {
+                (
+                    set.name.as_str(),
+                    set.markers.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn engine_marker_fixture_is_the_published_copy() {
+        use sha2::{Digest, Sha256};
+        let digest: String = Sha256::digest(ENGINE_MARKER)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            digest,
+            "7d602e35e50702f0f930d0fc77f85a8a7dca49d931808ec55f1483ea39b221c9"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn engine_marker_flags_exactly_its_session_folders() {
+        let unrelated = "0123456789abcdef0123456789abcdef-00";
+        let near_misses = [
+            format!("{ENGINE_SESSION}-00-copy"),
+            format!("{ENGINE_SESSION}-1"),
+            format!("{ENGINE_SESSION}-001"),
+            format!("x{ENGINE_SESSION}-00"),
+        ];
+        let mut sets = vec![
+            format!("{ENGINE_SESSION}-00"),
+            format!("{ENGINE_SESSION}-01"),
+            unrelated.to_owned(),
+        ];
+        sets.extend(near_misses.iter().cloned());
+        let media = mock_media(&sets.iter().map(String::as_str).collect::<Vec<_>>());
+        write_marker(media.path(), ENGINE_SESSION, ENGINE_MARKER);
+        let summary = summarize_fixture(media.path());
+        let marker = format!("{ENGINE_SESSION}-NTFS_VERIFY_FAILED.json");
+        let expected_00 = format!("{ENGINE_SESSION}-00");
+        let expected_01 = format!("{ENGINE_SESSION}-01");
+        assert_eq!(
+            untrusted_sets(&summary),
+            [
+                (expected_00.as_str(), vec![marker.as_str()]),
+                (expected_01.as_str(), vec![marker.as_str()]),
+            ]
+        );
+        assert_eq!(summary.backup_count, 7);
+        assert_eq!(summary.untrusted_backup_count, 2);
+        assert!(
+            summary.marker_warnings.is_empty(),
+            "{:?}",
+            summary.marker_warnings
+        );
+        // Reading never changes the marker.
+        assert_eq!(
+            fs::read(
+                media
+                    .path()
+                    .join("crispawn")
+                    .join("untrusted")
+                    .join(&marker)
+            )
+            .unwrap(),
+            ENGINE_MARKER
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contract_matching_rules() {
+        let restored = "0123456789abcdef0123456789abcdef";
+        let writer = "aaaabbbbccccddddeeeeffff00001111";
+        let listed = "11112222333344445555666677778888";
+        let loose = "22223333444455556666777788889999";
+        let broken = "99990000aaaabbbbccccddddeeeeffff";
+        let other_kind = "3333444455556666777788889999aaaa";
+        let trusted = "fedcba9876543210fedcba9876543210";
+        let sets: Vec<String> = [restored, listed, loose, broken, other_kind, trusted]
+            .iter()
+            .flat_map(|session| [format!("{session}-00"), format!("{session}-01")])
+            .collect();
+        let media = mock_media(&sets.iter().map(String::as_str).collect::<Vec<_>>());
+        // A restore-style marker (empty archives) whose session id is a backup set's id:
+        // the session_id rule flags that set.
+        write_marker(
+            media.path(),
+            restored,
+            &contract_marker(restored, &[], |_| {}),
+        );
+        // A marker naming only another session's archive folder flags exactly that folder.
+        let archive = format!("crispawn/backups/{listed}-01");
+        write_marker(
+            media.path(),
+            writer,
+            &contract_marker(writer, &[&archive], |_| {}),
+        );
+        // Only the exact relative path counts; the bare folder and "backups/<folder>" do not.
+        let bare = format!("{loose}-00");
+        let partial = format!("backups/{loose}-01");
+        write_marker(
+            media.path(),
+            "44445555666677778888999900001111",
+            &contract_marker(
+                "44445555666677778888999900001111",
+                &[&bare, &partial],
+                |_| {},
+            ),
+        );
+        // An unparseable marker still makes its file-name session untrusted.
+        write_marker(
+            media.path(),
+            broken,
+            br#"{"schema_version":1,"session_id":"#,
+        );
+        // A wrong kind or schema_version is a warning, and the marker still counts.
+        write_marker(
+            media.path(),
+            other_kind,
+            &contract_marker(other_kind, &[], |marker| {
+                marker["kind"] = json!("crispawn.other");
+                marker["schema_version"] = json!(2);
+            }),
+        );
+        // Other files in the folder are ignored.
         fs::write(
-            untrusted.join("aaaabbbbccccddddeeeeffff00001111-NTFS_VERIFY_FAILED.json"),
-            r#"{"schema":1,"session_id":"aaaabbbbccccddddeeeeffff00001111","archives":["crispawn/backups/11112222333344445555666677778888-00"],"failures":[],"files_checked":2}"#,
-        )
-        .unwrap();
-        fs::write(
-            untrusted.join("99990000aaaabbbbccccddddeeeeffff-NTFS_VERIFY_FAILED.json"),
-            r#"{"schema":1,"session_id":"#,
+            media
+                .path()
+                .join("crispawn")
+                .join("untrusted")
+                .join(format!("{trusted}.json")),
+            b"{}",
         )
         .unwrap();
         let summary = summarize_fixture(media.path());
-        assert_eq!(summary.backup_count, 4);
-        assert_eq!(summary.backup_bytes, 16);
-        assert_eq!(summary.untrusted_backup_count, 3);
-        let flags: Vec<_> = summary
-            .backup_sets
-            .iter()
-            .map(|set| (set.name.as_str(), set.untrusted, set.markers.len()))
+        let flagged: Vec<_> = untrusted_sets(&summary)
+            .into_iter()
+            .map(|(name, _)| name.to_owned())
             .collect();
         assert_eq!(
-            flags,
+            flagged,
             [
-                ("0123456789abcdef0123456789abcdef-00", true, 1),
-                ("11112222333344445555666677778888-00", true, 1),
-                ("99990000aaaabbbbccccddddeeeeffff-00", true, 1),
-                ("fedcba9876543210fedcba9876543210-00", false, 0),
+                format!("{restored}-00"),
+                format!("{restored}-01"),
+                format!("{listed}-01"),
+                format!("{other_kind}-00"),
+                format!("{other_kind}-01"),
+                format!("{broken}-00"),
+                format!("{broken}-01"),
             ]
         );
-        assert_eq!(summary.marker_warnings.len(), 1);
+        assert_eq!(summary.untrusted_backup_count, 7);
+        assert_eq!(
+            summary.marker_warnings.len(),
+            2,
+            "{:?}",
+            summary.marker_warnings
+        );
         assert!(
             summary.marker_warnings[0]
-                .starts_with("99990000aaaabbbbccccddddeeeeffff-NTFS_VERIFY_FAILED.json: ")
+                .starts_with(&format!("{other_kind}-NTFS_VERIFY_FAILED.json: "))
         );
-        assert_eq!(
-            fs::read(untrusted.join("99990000aaaabbbbccccddddeeeeffff-NTFS_VERIFY_FAILED.json"))
-                .unwrap(),
-            br#"{"schema":1,"session_id":"#
+        assert!(summary.marker_warnings[0].contains("kind is not crispawn.ntfs_verify_failed"));
+        assert!(summary.marker_warnings[0].contains("schema_version is not 1"));
+        assert!(
+            summary.marker_warnings[1].starts_with(&format!("{broken}-NTFS_VERIFY_FAILED.json: "))
         );
     }
 

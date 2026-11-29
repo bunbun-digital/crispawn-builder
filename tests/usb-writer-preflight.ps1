@@ -391,7 +391,15 @@ $backupFiles = @('crispawn\backups\2026-11-01-pc1\part-000.img', 'crispawn\backu
     'crispawn\backups\2026-11-20-pc2\part-000.img')
 # CRISPAWN untrusted-backup markers (crispawn\untrusted\<session>-NTFS_VERIFY_FAILED.json):
 # one names its own session, one names only another session's archive folder, one is malformed.
-$markedSession = '0123456789abcdef0123456789abcdef'
+# The first is the engine's own marker (contract schema 1), inline so a release package runs it.
+$markedSession = '7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19'
+$engineMarker = '{"archives":["crispawn/backups/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-00"],"created_unix_ms":"1795800000000",' +
+    '"failures":["crispawn/logs/7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19-complete-52efa18f/events-000000.jsonl: last 4 KiB differ (zero tail?)"],' +
+    '"files_checked":41,"kind":"crispawn.ntfs_verify_failed","schema_version":1,"session_id":"7f3c2a9e4b1d4c8f9a0e6b5d4c3b2a19"}' + "`n"
+$sha = [Security.Cryptography.SHA256]::Create()
+$engineMarkerSha = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($engineMarker))).Replace('-','').ToLowerInvariant()
+$sha.Dispose()
+if ($engineMarkerSha -cne '7d602e35e50702f0f930d0fc77f85a8a7dca49d931808ec55f1483ea39b221c9') { throw 'The inline engine marker differs from the published fixture.' }
 $archiveOnlySession = 'aaaabbbbccccddddeeeeffff00001111'
 $archiveOnlySet = '11112222333344445555666677778888-00'
 $malformedSession = '99990000aaaabbbbccccddddeeeeffff'
@@ -403,11 +411,11 @@ foreach ($relative in $backupFiles) {
     [IO.File]::WriteAllBytes($path, [Text.Encoding]::ASCII.GetBytes('backup ' + $relative))
 }
 $markers = [ordered]@{
-    "crispawn\untrusted\$markedSession-NTFS_VERIFY_FAILED.json" = '{"schema":1,"session_id":"' + $markedSession +
-        '","archives":["crispawn/backups/' + $markedSession + '-00"],"failures":[{"path":"data/data-000000.pbk"}],"files_checked":4}'
-    "crispawn\untrusted\$archiveOnlySession-NTFS_VERIFY_FAILED.json" = '{"schema":1,"session_id":"' + $archiveOnlySession +
-        '","archives":["crispawn/backups/' + $archiveOnlySet + '"],"failures":[],"files_checked":2}'
-    "crispawn\untrusted\$malformedSession-NTFS_VERIFY_FAILED.json" = '{"schema":1,"session_id":'
+    "crispawn\untrusted\$markedSession-NTFS_VERIFY_FAILED.json" = $engineMarker
+    "crispawn\untrusted\$archiveOnlySession-NTFS_VERIFY_FAILED.json" = '{"archives":["crispawn/backups/' + $archiveOnlySet +
+        '"],"created_unix_ms":"1795800000000","failures":[],"files_checked":2,"kind":"crispawn.ntfs_verify_failed",' +
+        '"schema_version":1,"session_id":"' + $archiveOnlySession + '"}' + "`n"
+    "crispawn\untrusted\$malformedSession-NTFS_VERIFY_FAILED.json" = '{"schema_version":1,"session_id":'
 }
 $null = New-Item -ItemType Directory -Path (Join-Path $dataRoot 'crispawn\untrusted') -Force
 foreach ($entry in $markers.GetEnumerator()) {
@@ -451,7 +459,7 @@ $preservation = $written.ntfs_preservation
 if (!$written.ntfs_preserved -or !$preservation.verified -or
     $preservation.partition_offset -ne $data.Offset -or $preservation.partition_bytes -ne $data.Size -or
     $preservation.volume_serial -cne '1122334455667788' -or $preservation.backup_count -ne 5 -or
-    (@($preservation.backups) -join ',') -cne "$markedSession-00,$archiveOnlySet,2026-11-01-pc1,2026-11-20-pc2,$malformedSession-00" -or
+    (@($preservation.backups) -join ',') -cne "$archiveOnlySet,2026-11-01-pc1,2026-11-20-pc2,$markedSession-00,$malformedSession-00" -or
     $preservation.entry_count -ne 14 -or $preservation.untrusted_entry_count -ne 3 -or
     $preservation.previous_volume_label -cne 'Backup3TB' -or
     (@($written.removed_esp_settings) -join ',') -cne 'crispawn-config.json') {
@@ -459,10 +467,10 @@ if (!$written.ntfs_preserved -or !$preservation.verified -or
 }
 # The backup inventory in result.json marks each set named by a marker, with the marker file.
 $expectedSets = @(
-    "$markedSession-00|True|$markedSession-NTFS_VERIFY_FAILED.json",
     "$archiveOnlySet|True|$archiveOnlySession-NTFS_VERIFY_FAILED.json",
     '2026-11-01-pc1|False|',
     '2026-11-20-pc2|False|',
+    "$markedSession-00|True|$markedSession-NTFS_VERIFY_FAILED.json",
     "$malformedSession-00|True|$malformedSession-NTFS_VERIFY_FAILED.json"
 ) -join "`n"
 $actualSets = @($preservation.backup_sets | ForEach-Object {
@@ -506,7 +514,7 @@ if (@(Get-ChildItem -LiteralPath $runReport -Force | Where-Object { $_.Attribute
 $markerPath = Join-Path $dataRoot "crispawn\untrusted\$markedSession-NTFS_VERIFY_FAILED.json"
 $markerText = [IO.File]::ReadAllText($markerPath)
 $markerChanges = @(
-    { [IO.File]::WriteAllText($markerPath, $markerText.Replace('"files_checked":4', '"files_checked":5'), [Text.UTF8Encoding]::new($false)) },
+    { [IO.File]::WriteAllText($markerPath, $markerText.Replace('"files_checked":41', '"files_checked":42'), [Text.UTF8Encoding]::new($false)) },
     { Remove-Item -LiteralPath $markerPath }
 )
 foreach ($change in $markerChanges) {

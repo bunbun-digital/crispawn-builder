@@ -1,0 +1,2 @@
+# Byte-exact copies of CRISPAWN engine output. Never convert their line endings.
+tests/fixtures/** -text
